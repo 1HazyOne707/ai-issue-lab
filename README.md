@@ -1,8 +1,10 @@
 # AI Issue Lab
 
-A small GitHub Actions project that turns a GitHub issue and its discussion into a structured, source-linked report.
+A GitHub Actions project for evidence-linked issue analysis and repository activity monitoring.
 
 ## What it does
+
+### Issue Analyzer
 
 The Issue Analyzer workflow accepts an owner, repository, and issue number. It then:
 
@@ -15,7 +17,26 @@ The Issue Analyzer workflow accepts an owner, repository, and issue number. It t
 
 The baseline analyzer is deterministic and does not require an external LLM or API. Its report distinguishes extracted source material from derived counts and metadata; it does not invent technical conclusions or modify the issue.
 
-## Run an analysis
+### Repository Watcher
+
+The Repository Watcher runs every 10 minutes and can also be started manually from **Actions → Repository Watcher**. It discovers non-archived **public** repositories owned by the selected GitHub account and collects:
+
+- Issue and pull-request updates
+- Issue comments
+- Pull-request reviews and inline review comments
+- Failed GitHub Actions workflow runs (the newest 100 runs per repository; the report warns when the API has more)
+
+Each scan writes `watch-report.json` and `watch-report.md`, listing the exact repositories scanned and including source URLs and any repository/API collection errors. The report is attached to the workflow run and added to its summary.
+
+The watcher stores per-repository checkpoints and event-deduplication keys on the dedicated `watcher-state` branch. The first scan uses a 24-hour lookback; later scans overlap the previous checkpoint by five minutes to avoid missing events at scan boundaries. Incomplete repository scans do not advance that repository's checkpoint.
+
+This repository is public, so the watcher deliberately excludes private repositories: reports can contain issue titles, comments, and review text, and must not publish private project content as public workflow artifacts. Private-repository monitoring is not enabled until a private report destination is selected.
+
+For cross-repository Actions-run visibility, add a fine-grained repository secret named `WATCHER_GITHUB_TOKEN`, scoped to the public repositories being monitored with read access to Issues, Pull requests, and Actions. Without it, the workflow falls back to its repository-scoped `GITHUB_TOKEN`; the report will flag cross-repository Actions endpoints that token cannot read. The workflow's own token can write only the watcher checkpoint branch in this repository.
+
+The initial watcher publishes reports and workflow summaries; it does not yet send direct messages or modify issues, pull requests, labels, or repository settings.
+
+## Run an issue analysis
 
 1. Open the repository's **Actions** tab.
 2. Select **Issue Analyzer** and choose **Run workflow**.
@@ -24,7 +45,7 @@ The baseline analyzer is deterministic and does not require an external LLM or A
 
 The workflow token needs permission to read the target issue. The default `GITHUB_TOKEN` can read this repository and public GitHub issues; analyzing a private issue in another repository requires a separately configured token with access to that repository.
 
-## Report structure
+## Issue report structure
 
 `report.json` contains:
 
@@ -44,4 +65,4 @@ Run the local test suite with:
 python -m unittest discover -s tests -v
 ```
 
-Pull requests and pushes that change the analyzer, tests, workflow, or README run the test job. Manual workflow dispatch runs the tests first, then generates and uploads the report.
+Pull requests and pushes that change the analyzer, watcher, tests, workflow, or README run the Issue Analyzer test job.
