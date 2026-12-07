@@ -4,43 +4,73 @@ on:
   workflow_dispatch:
     inputs:
       owner:
+        description: GitHub issue owner
         required: true
+        type: string
       repo:
+        description: GitHub repository name
         required: true
+        type: string
       issue:
+        description: Issue number
         required: true
+        type: number
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/issue-analyzer.yml'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'README.md'
+  pull_request:
+    paths:
+      - '.github/workflows/issue-analyzer.yml'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'README.md'
+
+permissions:
+  contents: read
+  issues: read
 
 jobs:
-  analyze:
+  test:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run analyzer tests
+        run: python -m unittest discover -s tests -v
 
-      - name: Fetch + Analyze Issue
+  analyze:
+    if: github.event_name == 'workflow_dispatch'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch issue and generate structured report
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OWNER: ${{ github.event.inputs.owner }}
           REPO: ${{ github.event.inputs.repo }}
           ISSUE: ${{ github.event.inputs.issue }}
         run: |
-          python3 << 'PY'
-          import os, json, urllib.request
-
-          token = os.environ["GITHUB_TOKEN"]
-          owner = os.environ["OWNER"]
-          repo = os.environ["REPO"]
-          issue_num = os.environ["ISSUE"]
-
-          def gh(path):
-              req = urllib.request.Request(
-                  f"https://api.github.com{path}",
-                  headers={"Authorization": f"token {token}"}
-              )
-              return json.loads(urllib.request.urlopen(req).read())
-
-          issue = gh(f"/repos/{owner}/{repo}/issues/{issue_num}")
-          comments = gh(f"/repos/{owner}/{repo}/issues/{issue_num}/comments")
-
-          print(issue["title"])
-          PY
+          python scripts/analyze_issue.py \
+            --owner "$OWNER" \
+            --repo "$REPO" \
+            --issue "$ISSUE" \
+            --output-dir issue-report
+      - name: Upload issue analysis report
+        uses: actions/upload-artifact@v4
+        with:
+          name: issue-analysis-${{ github.run_id }}
+          path: issue-report/
+          if-no-files-found: error
+          retention-days: 30
