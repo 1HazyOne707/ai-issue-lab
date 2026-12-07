@@ -1,0 +1,101 @@
+name: Repository Watcher
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+    inputs:
+      owner:
+        description: GitHub account whose owned repositories should be monitored
+        required: true
+        default: 1HazyOne707
+        type: string
+      lookback_hours:
+        description: Initial lookback window when a repository has no saved checkpoint
+        required: true
+        default: '24'
+        type: string
+
+concurrency:
+  group: repository-watcher
+  cancel-in-progress: false
+
+permissions:
+  actions: read
+  contents: write
+  issues: read
+  pull-requests: read
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out watcher
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Restore persistent watcher checkpoint
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git ls-remote --exit-code --heads origin watcher-state >/dev/null 2>&1; then
+            git fetch origin watcher-state
+            git show FETCH_HEAD:watcher-state.json > "$RUNNER_TEMP/watcher-state.json"
+          else
+            printf '%s\n' '{"schema_version":"1.0","repositories":{}}' > "$RUNNER_TEMP/watcher-state.json"
+          fi
+
+      - name: Collect repository activity
+        env:
+          GITHUB_TOKEN: ${{ secrets.WATCHER_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.event.inputs.owner || '1HazyOne707' }}
+          LOOKBACK_HOURS: ${{ github.event.inputs.lookback_hours || '24' }}
+        run: |
+          python scripts/watch_repositories.py \
+            --owner "$OWNER" \
+            --lookback-hours "$LOOKBACK_HOURS" \
+            --state-file "$RUNNER_TEMP/watcher-state.json" \
+            --output-dir watcher-report
+
+      - name: Add report to workflow summary
+        if: always()
+        run: |
+          if [ -f watcher-report/watch-report.md ]; then
+            cat watcher-report/watch-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload activity report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: repository-activity-${{ github.run_id }}
+          path: watcher-report/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Persist watcher checkpoint
+        if: success()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git fetch origin watcher-state 2>/dev/null; then
+            git switch --force-create watcher-state origin/watcher-state
+          else
+            git switch --orphan watcher-state
+            git rm -rf . >/dev/null 2>&1 || true
+          fi
+          cp "$RUNNER_TEMP/watcher-state.json" watcher-state.json
+          git add watcher-state.json
+          if git diff --cached --quiet; then
+            echo "Watcher checkpoint unchanged."
+            exit 0
+          fi
+          git commit -m "chore: update repository watcher checkpoint"
+          git push origin watcher-state

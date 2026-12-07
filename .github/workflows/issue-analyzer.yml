@@ -18,13 +18,13 @@ on:
   push:
     branches: [main]
     paths:
-      - '.github/workflows/issue-analyzer.yml'
+      - '.github/workflows/**'
       - 'scripts/**'
       - 'tests/**'
       - 'README.md'
   pull_request:
     paths:
-      - '.github/workflows/issue-analyzer.yml'
+      - '.github/workflows/**'
       - 'scripts/**'
       - 'tests/**'
       - 'README.md'
