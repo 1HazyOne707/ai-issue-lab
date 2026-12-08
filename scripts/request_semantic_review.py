@@ -92,6 +92,7 @@ def request_semantic_review(
     api_url: str,
     api_key: str,
     opener: Callable[..., Any] = urlopen,
+    bypass_secret: str = "",
 ) -> dict[str, Any]:
     if not api_key or len(api_key) < 32:
         raise ValueError("TESS_AGENT_API_KEY must contain at least 32 characters")
@@ -110,19 +111,27 @@ def request_semantic_review(
     if len(body) > MAX_PACKET_BYTES + 20_000:
         raise ValueError("Serialized semantic review request exceeds the request size limit")
 
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "User-Agent": "ai-issue-lab-semantic-pr-review",
+    }
+    if bypass_secret:
+        headers["x-vercel-protection-bypass"] = bypass_secret
     request = Request(
         normalize_api_url(api_url),
         data=body,
         method="POST",
-        headers={
-            "Accept": "application/json",
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "User-Agent": "ai-issue-lab-semantic-pr-review",
-        },
+        headers=headers,
     )
     try:
         with opener(request, timeout=90) as response:
+            final_url = getattr(response, "geturl", lambda: request.full_url)()
+            if "vercel.com/sso-api" in final_url:
+                raise AgentAPIError(
+                    "Vercel deployment SSO blocked the API request; configure VERCEL_AUTOMATION_BYPASS_SECRET"
+                )
             raw = response.read(MAX_RESPONSE_BYTES + 1)
     except HTTPError as exc:
         detail = ""
@@ -270,7 +279,12 @@ def main() -> int:
     packet = json.loads(args.packet.read_text(encoding="utf-8"))
     if not isinstance(packet, dict):
         parser.error("Evidence packet must be a JSON object")
-    result = request_semantic_review(packet, api_url, api_key)
+    result = request_semantic_review(
+        packet,
+        api_url,
+        api_key,
+        bypass_secret=os.getenv("VERCEL_AUTOMATION_BYPASS_SECRET", ""),
+    )
     json_path, markdown_path = write_review(result, args.output_dir)
     print(f"Semantic review result: {result['status']} ({result['review']['status']})")
     print(f"Wrote {json_path} and {markdown_path}")

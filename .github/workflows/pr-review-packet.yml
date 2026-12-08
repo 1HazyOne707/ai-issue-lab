@@ -85,6 +85,7 @@ jobs:
         env:
           TESS_AGENT_API_URL: ${{ secrets.TESS_AGENT_API_URL }}
           TESS_AGENT_API_KEY: ${{ secrets.TESS_AGENT_API_KEY }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
         run: |
           python scripts/request_semantic_review.py \
             --packet pr-review-packet/pr-review-packet.json \

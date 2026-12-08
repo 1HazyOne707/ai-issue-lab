@@ -75,7 +75,7 @@ The workflow uploads JSON and Markdown evidence artifacts and adds the Markdown 
 
 ### Optional semantic review
 
-The manual workflow can send the collected packet to the Codex-Garden Software Engineering Agent API for a model-backed review. Add the GitHub Actions secrets `TESS_AGENT_API_URL` (the deployed chatbot base URL) and `TESS_AGENT_API_KEY` (the matching bearer key), then enable **semantic_review** when dispatching the workflow. The review JSON and Markdown are included in the same downloadable artifact and workflow summary.
+The manual workflow can send the collected packet to the Codex-Garden Software Engineering Agent API for a model-backed review. Add the GitHub Actions secrets `TESS_AGENT_API_URL` (the deployed chatbot base URL) and `TESS_AGENT_API_KEY` (the matching bearer key), then enable **semantic_review** when dispatching the workflow. If Vercel Deployment Protection/SSO is enabled for that URL, also add `VERCEL_AUTOMATION_BYPASS_SECRET`; the client sends it only as Vercel's protection-bypass header. The review JSON and Markdown are included in the same downloadable artifact and workflow summary.
 
 The review returns evidence-linked findings, acceptance-criterion assessments, positive observations, and verification gaps. It treats repository content as untrusted, validates cited evidence IDs, and reports incomplete or unavailable analysis as partial. It does not post GitHub reviews/comments, approve, request changes, run contributor code, create branches, or merge. Semantic review is opt-in; packet collection remains usable without the API secrets.
 

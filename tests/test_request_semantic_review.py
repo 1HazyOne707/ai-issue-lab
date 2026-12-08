@@ -133,6 +133,37 @@ class SemanticReviewClientTests(unittest.TestCase):
         self.assertEqual(seen["body"]["repository"], "owner/repo")
         self.assertEqual(seen["body"]["packet"], packet())
 
+    def test_sends_vercel_protection_bypass_header_when_configured(self):
+        expected = response()
+
+        def opener(request, timeout):
+            self.assertEqual(
+                request.get_header("X-vercel-protection-bypass"), "vercel-bypass-secret"
+            )
+            return FakeResponse(json.dumps(expected).encode("utf-8"))
+
+        result = request_semantic_review(
+            packet(),
+            "https://agent.example",
+            API_KEY,
+            opener=opener,
+            bypass_secret="vercel-bypass-secret",
+        )
+        self.assertEqual(result["status"], "completed")
+
+    def test_reports_vercel_sso_redirect_as_a_protection_configuration_error(self):
+        class SSOResponse(FakeResponse):
+            def geturl(self):
+                return "https://vercel.com/sso-api?url=https%3A%2F%2Fagent.example"
+
+        def opener(_request, timeout):
+            return SSOResponse(b"Vercel sign-in")
+
+        with self.assertRaisesRegex(AgentAPIError, "VERCEL_AUTOMATION_BYPASS_SECRET"):
+            request_semantic_review(
+                packet(), "https://agent.example", API_KEY, opener=opener
+            )
+
     def test_rejects_missing_key_or_non_packet_input_before_network_call(self):
         with self.assertRaises(ValueError):
             request_semantic_review(packet(), "https://agent.example", "short")
