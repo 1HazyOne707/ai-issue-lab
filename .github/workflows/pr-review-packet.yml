@@ -16,18 +16,27 @@ on:
         description: Pull-request number
         required: true
         type: number
+      semantic_review:
+        description: Send the evidence packet to the model-backed semantic reviewer
+        required: false
+        default: false
+        type: boolean
   push:
     branches: [main]
     paths:
       - '.github/workflows/pr-review-packet.yml'
       - 'scripts/build_pr_review_packet.py'
+      - 'scripts/request_semantic_review.py'
       - 'tests/test_build_pr_review_packet.py'
+      - 'tests/test_request_semantic_review.py'
       - 'README.md'
   pull_request:
     paths:
       - '.github/workflows/pr-review-packet.yml'
       - 'scripts/build_pr_review_packet.py'
+      - 'scripts/request_semantic_review.py'
       - 'tests/test_build_pr_review_packet.py'
+      - 'tests/test_request_semantic_review.py'
       - 'README.md'
 
 permissions:
@@ -71,11 +80,24 @@ jobs:
             --repo "$REPO" \
             --pr "$PR_NUMBER" \
             --output-dir pr-review-packet
-      - name: Add packet to workflow summary
+      - name: Run semantic PR review (read-only; no GitHub review actions)
+        if: inputs.semantic_review
+        env:
+          TESS_AGENT_API_URL: ${{ secrets.TESS_AGENT_API_URL }}
+          TESS_AGENT_API_KEY: ${{ secrets.TESS_AGENT_API_KEY }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          python scripts/request_semantic_review.py \
+            --packet pr-review-packet/pr-review-packet.json \
+            --output-dir pr-review-packet
+      - name: Add packet and semantic review to workflow summary
         if: always()
         run: |
           if [ -f pr-review-packet/pr-review-packet.md ]; then
             cat pr-review-packet/pr-review-packet.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f pr-review-packet/semantic-review.md ]; then
+            cat pr-review-packet/semantic-review.md >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Upload evidence packet
         if: always()
