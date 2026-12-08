@@ -66,3 +66,13 @@ python -m unittest discover -s tests -v
 ```
 
 Pull requests and pushes that change the analyzer, watcher, tests, workflow, or README run the Issue Analyzer test job.
+
+## PR Review Evidence Packet
+
+The **PR Review Evidence Packet** workflow is available under **Actions → PR Review Evidence Packet**. Run it manually with a repository owner, repository name, and pull-request number. It collects PR metadata and base/head SHAs, paginated changed-file metadata and available patches, commits, explicitly linked closing-keyword issues and acceptance-criteria bullets, check runs, combined commit status, reviews, inline review comments, and PR discussion comments.
+
+The workflow uploads JSON and Markdown evidence artifacts and adds the Markdown packet to the Actions run summary. The collector is read-only: it does not check out or execute contributor code, run target-repository tests, post comments or reviews, approve, request changes, or merge.
+
+The packet marks collection gaps rather than presenting incomplete evidence as complete. GitHub's pull-request-files API is capped at 300 files; GitHub may omit patches for binary or oversized files. The combined commit-status endpoint reports the latest status per context, not the complete status-event history. Only explicit closing-keyword references in the PR body are resolved; bare issue numbers are not treated as linked requirements.
+
+The initial workflow is intended for public target repositories readable by the workflow token. Private cross-repository access is not enabled. The packet's assessment status remains not_performed: evidence collection is not a correctness, security, or quality verdict.
