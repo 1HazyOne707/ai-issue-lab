@@ -1,0 +1,51 @@
+name: DCO
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dco-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dco:
+    name: dco
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check Signed-off-by trailers
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          if [ "$PR_AUTHOR" = "$OWNER" ] || [ "$PR_AUTHOR" = "dependabot[bot]" ]; then
+            echo "Maintainer or Dependabot pull request: sign-off not required."
+            exit 0
+          fi
+          fail=0
+          for sha in $(git rev-list --no-merges "$BASE_SHA..$HEAD_SHA"); do
+            author_email=$(git show -s --format='%ae' "$sha" | tr '[:upper:]' '[:lower:]')
+            committer_email=$(git show -s --format='%ce' "$sha" | tr '[:upper:]' '[:lower:]')
+            signoffs=$(git show -s --format='%B' "$sha" | grep -iE '^Signed-off-by: .+ <[^>]+>[[:space:]]*$' | sed -E 's/.*<([^>]+)>[[:space:]]*$/\1/' | tr '[:upper:]' '[:lower:]' || true)
+            if printf '%s\n' "$signoffs" | grep -qxF -e "$author_email" -e "$committer_email"; then
+              echo "ok      $(git show -s --format='%h %s' "$sha")"
+            else
+              echo "::error::Commit $(git show -s --format='%h' "$sha") is missing a matching 'Signed-off-by' line"
+              fail=1
+            fi
+          done
+          if [ "$fail" -ne 0 ]; then
+            echo "Every commit needs a sign-off certifying the Developer Certificate of Origin (https://developercertificate.org)."
+            echo "Add one with 'git commit -s'. To fix existing commits: 'git rebase --signoff main' then 'git push --force-with-lease'."
+            exit 1
+          fi
