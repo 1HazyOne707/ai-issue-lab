@@ -1,0 +1,109 @@
+name: PR Review Evidence Packet
+
+on:
+  workflow_dispatch:
+    inputs:
+      owner:
+        description: GitHub repository owner
+        required: true
+        default: 1HazyOne707
+        type: string
+      repo:
+        description: GitHub repository name
+        required: true
+        type: string
+      pr:
+        description: Pull-request number
+        required: true
+        type: number
+      semantic_review:
+        description: Send the evidence packet to the model-backed semantic reviewer
+        required: false
+        default: false
+        type: boolean
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/pr-review-packet.yml'
+      - 'scripts/build_pr_review_packet.py'
+      - 'scripts/request_semantic_review.py'
+      - 'tests/test_build_pr_review_packet.py'
+      - 'tests/test_request_semantic_review.py'
+      - 'README.md'
+  pull_request:
+    paths:
+      - '.github/workflows/pr-review-packet.yml'
+      - 'scripts/build_pr_review_packet.py'
+      - 'scripts/request_semantic_review.py'
+      - 'tests/test_build_pr_review_packet.py'
+      - 'tests/test_request_semantic_review.py'
+      - 'README.md'
+
+permissions:
+  contents: read
+  checks: read
+  statuses: read
+  issues: read
+  pull-requests: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run repository test suite
+        run: python -m unittest discover -s tests -v
+
+  collect:
+    if: github.event_name == 'workflow_dispatch'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Collect PR evidence (does not execute PR code)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ inputs.owner }}
+          REPO: ${{ inputs.repo }}
+          PR_NUMBER: ${{ inputs.pr }}
+        run: |
+          python scripts/build_pr_review_packet.py \
+            --owner "$OWNER" \
+            --repo "$REPO" \
+            --pr "$PR_NUMBER" \
+            --output-dir pr-review-packet
+      - name: Run semantic PR review (read-only; no GitHub review actions)
+        if: inputs.semantic_review
+        env:
+          TESS_AGENT_API_URL: ${{ secrets.TESS_AGENT_API_URL }}
+          TESS_AGENT_API_KEY: ${{ secrets.TESS_AGENT_API_KEY }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          python scripts/request_semantic_review.py \
+            --packet pr-review-packet/pr-review-packet.json \
+            --output-dir pr-review-packet
+      - name: Add packet and semantic review to workflow summary
+        if: always()
+        run: |
+          if [ -f pr-review-packet/pr-review-packet.md ]; then
+            cat pr-review-packet/pr-review-packet.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f pr-review-packet/semantic-review.md ]; then
+            cat pr-review-packet/semantic-review.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload evidence packet
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-review-packet-${{ inputs.owner }}-${{ inputs.repo }}-${{ inputs.pr }}-${{ github.run_id }}
+          path: pr-review-packet/
+          if-no-files-found: warn
+          retention-days: 30
