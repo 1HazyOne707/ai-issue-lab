@@ -30,11 +30,36 @@ Each scan writes `watch-report.json` and `watch-report.md`, listing the exact re
 
 The watcher stores per-repository checkpoints and event-deduplication keys on the dedicated `watcher-state` branch. The first scan uses a 24-hour lookback; later scans overlap the previous checkpoint by five minutes to avoid missing events at scan boundaries. Incomplete repository scans do not advance that repository's checkpoint.
 
-This repository is public, so the watcher deliberately excludes private repositories: reports can contain issue titles, comments, and review text, and must not publish private project content as public workflow artifacts. Private-repository monitoring is not enabled until a private report destination is selected.
+This repository is public, so the hosted watcher deliberately excludes private repositories: reports can contain issue titles, comments, and review text, and must not publish private project content as public workflow artifacts. Private-repository activity is not included in public workflow artifacts.
+
+### Local checkout audit
+
+`scripts/audit_local_checkouts.py` is a read-only Mac-side companion for local repository freshness. It discovers all non-fork repositories owned by the authenticated `gh` account, then reports checkout presence, branch and HEAD, upstream tracking state, working-tree change counts, and comparisons against remote default/same-name branches using local Git objects or GitHub's read-only compare API.
+
+Run it from this repository:
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/audit_local_checkouts.py --root "$HOME/GitHub"
+```
+
+The report is emitted to stdout only. The collector does not fetch, pull, push, checkout, reset, stash, clean, commit, or write a report file. Git remote-tracking comparisons use the refs already present locally and are explicitly marked as potentially stale; remote branch heads are queried read-only through `gh`. If the local commit is not available to GitHub's compare API or a comparison cannot be completed, the result is reported as unknown rather than guessed. The output can contain private repository names and local worktree state: keep it on the Mac and do not upload or publish it. This command is currently operator-run; no Mac background schedule has been installed.
 
 For cross-repository Actions-run visibility, add a fine-grained repository secret named `WATCHER_GITHUB_TOKEN`, scoped to the public repositories being monitored with read access to Issues, Pull requests, and Actions. Without it, the workflow falls back to its repository-scoped `GITHUB_TOKEN`; the report will flag cross-repository Actions endpoints that token cannot read. The workflow's own token can write only the watcher checkpoint branch in this repository.
 
 The initial watcher publishes reports and workflow summaries; it does not yet send direct messages or modify issues, pull requests, labels, or repository settings.
+
+### CI source investigation
+
+For a failed Actions run, the watcher now attempts to:
+
+1. Identify the previous successful run of the same workflow and branch.
+2. Compare that successful commit with the failed commit and include bounded, redacted diff hunks and changed-file links.
+3. Extract common Python and JavaScript/TypeScript file-and-line references from failed-step logs.
+4. Retrieve bounded source context at the exact failed commit, rejecting paths that cannot be normalized inside the repository.
+5. Parse referenced Python source with the standard-library AST to report enclosing classes/functions, imports, and calls in the innermost scope. Parsing is syntax-only; target code is never imported or executed.
+6. Search the failed commit's repository tree for Python test files matching changed module filenames, and list those candidates without executing them.
+
+This is evidence collection and deterministic Python source inspection, not an autonomous repair agent. The project currently has no configured language-model runtime: it does not generate patches, execute tests from monitored repositories, or open repair pull requests. Those capabilities require a separately designed execution boundary and explicit model/runtime configuration. The watcher records unavailable or partial evidence instead of treating it as a diagnosis.
 
 ## Run an issue analysis
 

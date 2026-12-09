@@ -1,7 +1,12 @@
+import io
+import json
+import os
 import tempfile
 import unittest
+import zipfile
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from scripts import watch_repositories
@@ -49,6 +54,346 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertEqual(scope, "public_owner_fallback")
         self.assertEqual(collection.call_args.args[0], "/users/acme/repos")
 
+    def test_explicit_allowlist_rejects_private_repositories_for_public_reports(self):
+        records = {
+            "/repos/acme/private-project": {"full_name": "acme/private-project", "private": True, "archived": False},
+            "/repos/acme/public-project": {"full_name": "acme/public-project", "private": False, "archived": False},
+        }
+        def fake_request(path, token, params=None):
+            return records[path]
+        with patch.object(watch_repositories, "request_json", side_effect=fake_request):
+            repositories, scope, errors = watch_repositories.select_repositories(
+                "acme", "token", ["private-project", "public-project", "other/repo"]
+            )
+        self.assertEqual([item["full_name"] for item in repositories], ["acme/public-project"])
+        self.assertEqual(scope, "explicit_allowlist")
+        self.assertEqual(len(errors), 2)
+        self.assertIn("private repository selection was skipped", errors[0])
+        self.assertIn("outside the configured owner", errors[1])
+        self.assertNotIn("private-project", " ".join(errors))
+
+    def test_explicit_allowlist_reports_inaccessible_repository(self):
+        with patch.object(
+            watch_repositories, "request_json", side_effect=watch_repositories.GitHubAPIError("HTTP 404: Not Found")
+        ):
+            repositories, scope, errors = watch_repositories.select_repositories(
+                "acme", "token", ["private-project"]
+            )
+        self.assertEqual(repositories, [])
+        self.assertEqual(scope, "explicit_allowlist")
+        self.assertIn("inaccessible or unauthorized", errors[0])
+        self.assertNotIn("private-project", errors[0])
+
+    def test_workflow_run_pagination_continues_until_scan_window_is_covered(self):
+        now = watch_repositories.utc_now()
+        recent = [{"id": index, "updated_at": (now - timedelta(minutes=5)).isoformat()} for index in range(100)]
+        old = [{"id": 101, "updated_at": (now - timedelta(hours=3)).isoformat()}]
+        calls = []
+        def fake_request(path, token, params=None):
+            calls.append(params["page"])
+            if params["page"] == 1:
+                return {"total_count": 250, "workflow_runs": list(recent)}
+            return {"total_count": 250, "workflow_runs": old}
+        with patch.object(watch_repositories, "request_json", side_effect=fake_request):
+            runs, warnings = watch_repositories.fetch_workflow_runs(
+                "acme/project", "token", now - timedelta(hours=1)
+            )
+        self.assertEqual(calls, [1, 2])
+        self.assertEqual(len(runs), 101)
+        self.assertEqual(warnings, [])
+
+    def test_extract_failed_log_excerpts_matches_failed_job_and_step(self):
+        archive_buffer = io.BytesIO()
+        with zipfile.ZipFile(archive_buffer, "w") as archive:
+            archive.writestr("analyze/Fetch Analyze Issue.txt", "setup\ntraceback line\nerror: missing token\n")
+            archive.writestr("analyze/Checkout.txt", "checkout succeeded\n")
+        jobs = [{
+            "name": "analyze",
+            "steps": [
+                {"name": "Fetch Analyze Issue", "conclusion": "failure"},
+                {"name": "Checkout", "conclusion": "success"},
+            ],
+        }]
+        excerpts = watch_repositories.extract_failed_log_excerpts(archive_buffer.getvalue(), jobs)
+        self.assertEqual(len(excerpts), 1)
+        self.assertEqual(excerpts[0]["step"], "Fetch Analyze Issue")
+        self.assertIn("error: missing token", excerpts[0]["excerpt"])
+
+    def test_extract_failed_log_excerpts_redacts_common_credentials(self):
+        secret_token = "ghp_" + "A" * 36
+        archive_buffer = io.BytesIO()
+        with zipfile.ZipFile(archive_buffer, "w") as archive:
+            archive.writestr(
+                "analyze/Fetch Analyze Issue.txt",
+                f"GITHUB_TOKEN={secret_token}\nAuthorization: Bearer bearer-secret-value\nAuthorization: token legacy-test-sentinel\npassword=hunter2\n",
+            )
+        jobs = [{"name": "analyze", "steps": [{"name": "Fetch Analyze Issue", "conclusion": "failure"}]}]
+
+        excerpts = watch_repositories.extract_failed_log_excerpts(archive_buffer.getvalue(), jobs)
+
+        self.assertEqual(excerpts[0]["status"], "available")
+        self.assertEqual(excerpts[0]["redaction_status"], "best_effort")
+        self.assertNotIn(secret_token, excerpts[0]["excerpt"])
+        self.assertNotIn("bearer-secret-value", excerpts[0]["excerpt"])
+        self.assertNotIn("legacy-test-sentinel", excerpts[0]["excerpt"])
+        self.assertNotIn("hunter2", excerpts[0]["excerpt"])
+        self.assertGreaterEqual(excerpts[0]["excerpt"].count("[REDACTED]"), 3)
+
+    def test_extract_failed_log_excerpts_marks_oversized_entry_truncated(self):
+        archive_buffer = io.BytesIO()
+        with zipfile.ZipFile(archive_buffer, "w") as archive:
+            archive.writestr("analyze/Fetch Analyze Issue.txt", "123456")
+        jobs = [{"name": "analyze", "steps": [{"name": "Fetch Analyze Issue", "conclusion": "failure"}]}]
+
+        with patch.object(watch_repositories, "MAX_LOG_ENTRY_BYTES", 5):
+            excerpts = watch_repositories.extract_failed_log_excerpts(archive_buffer.getvalue(), jobs)
+
+        self.assertEqual(excerpts[0]["status"], "truncated")
+        self.assertEqual(excerpts[0]["excerpt"], "")
+        self.assertEqual(excerpts[0]["redaction_status"], "best_effort")
+
+    def test_request_bytes_rejects_declared_oversized_archive_before_reading(self):
+        class FakeResponse:
+            headers = {"Content-Length": "9"}
+            read_calls = 0
+            def __enter__(self): return self
+            def __exit__(self, *_args): return False
+            def read(self, _size=-1):
+                self.read_calls += 1
+                return b"x"
+
+        response = FakeResponse()
+        with patch.object(watch_repositories, "MAX_LOG_ARCHIVE_BYTES", 8), patch.object(
+            watch_repositories, "urlopen", return_value=response
+        ), self.assertRaisesRegex(watch_repositories.GitHubAPIError, "download size limit"):
+            watch_repositories.request_bytes("/repos/acme/project/actions/jobs/1/logs", "token")
+        self.assertEqual(response.read_calls, 0)
+
+    def test_request_bytes_enforces_streamed_limit_without_content_length(self):
+        class FakeResponse:
+            headers = {}
+            data = b"0123456789"
+            offset = 0
+            requested = []
+            def __enter__(self): return self
+            def __exit__(self, *_args): return False
+            def read(self, size=-1):
+                self.requested.append(size)
+                chunk = self.data[self.offset:self.offset + size]
+                self.offset += len(chunk)
+                return chunk
+
+        response = FakeResponse()
+        with patch.object(watch_repositories, "MAX_LOG_ARCHIVE_BYTES", 8), patch.object(
+            watch_repositories, "urlopen", return_value=response
+        ), self.assertRaisesRegex(watch_repositories.GitHubAPIError, "download size limit"):
+            watch_repositories.request_bytes("/repos/acme/project/actions/jobs/1/logs", "token")
+        self.assertLessEqual(response.offset, 9)
+
+    def test_fetch_commit_comparison_returns_changed_files_and_bounded_redacted_patch(self):
+        patch_text = "diff --git a/app.py b/app.py\n+GITHUB_TOKEN=" + "ghp_" + "A" * 36 + "\n" + ("+line\n" * 1000)
+        pages = [
+            {"status": "ahead", "html_url": "https://example.test/compare/base...head",
+             "ahead_by": 2, "behind_by": 0, "total_commits": 2,
+             "files": [{"filename": "app.py", "status": "modified", "additions": 401,
+                        "deletions": 1, "changes": 402, "blob_url": "https://example.test/blob/app",
+                        "raw_url": "https://example.test/raw/app", "patch": patch_text}]},
+        ]
+        with patch.object(watch_repositories, "request_json", side_effect=pages) as request:
+            comparison = watch_repositories.fetch_commit_comparison("acme/project", "token", "base", "head")
+        self.assertEqual(comparison["url"], "https://example.test/compare/base...head")
+        self.assertEqual(comparison["files_status"], "complete")
+        self.assertEqual(comparison["files"][0]["filename"], "app.py")
+        self.assertNotIn("ghp_", comparison["files"][0]["patch"])
+        self.assertIn("[REDACTED]", comparison["files"][0]["patch"])
+        self.assertIn("patch excerpt truncated", comparison["files"][0]["patch"])
+        self.assertIn("base...head", request.call_args.args[0])
+
+    def test_extract_source_locations_normalizes_runner_paths_and_rejects_outside_paths(self):
+        excerpts = [{
+            "job": "tests", "step": "pytest",
+            "excerpt": (
+                'File "/home/runner/work/project/project/src/module.py", line 27, in run\n'
+                '  at handler (/home/runner/work/project/project/web/app.ts:91:4)\n'
+                'File "/etc/passwd", line 1, in open\n'
+                'File "../../outside.py", line 8, in escape\n'
+            ),
+        }]
+        locations = watch_repositories.extract_source_locations(excerpts, "acme/project")
+        self.assertEqual([(item["path"], item["line"]) for item in locations], [
+            ("src/module.py", 27), ("web/app.ts", 91),
+        ])
+
+    def test_fetch_source_contexts_reads_file_at_failed_sha_and_links_exact_line(self):
+        import base64
+        source = "\n".join(f"line {number}" for number in range(1, 31))
+        payload = {
+            "encoding": "base64", "size": len(source),
+            "content": base64.b64encode(source.encode()).decode(),
+            "html_url": "https://github.com/acme/project/blob/failed/src/module.py",
+        }
+        excerpts = [{"job": "tests", "step": "pytest",
+                     "excerpt": 'File "/home/runner/work/project/project/src/module.py", line 15, in run'}]
+        with patch.object(watch_repositories, "request_json", return_value=payload) as request:
+            contexts = watch_repositories.fetch_source_contexts("acme/project", "token", "failed-sha", excerpts)
+        self.assertEqual(request.call_args.args[0], "/repos/acme/project/contents/src/module.py")
+        self.assertEqual(request.call_args.args[2], {"ref": "failed-sha"})
+        self.assertEqual(contexts[0]["line"], 15)
+        self.assertEqual(contexts[0]["start_line"], 7)
+        self.assertEqual(contexts[0]["end_line"], 23)
+        self.assertIn("#L15", contexts[0]["source_url"])
+        self.assertIn("15: line 15", contexts[0]["excerpt"])
+        self.assertEqual(contexts[0]["source_analysis"]["status"], "syntax_error")
+
+    def test_fetch_test_candidates_matches_module_filename_conventions(self):
+        tree = {"truncated": False, "tree": [
+            {"type": "blob", "path": "src/worker.py"},
+            {"type": "blob", "path": "tests/test_worker.py"},
+            {"type": "blob", "path": "tests/worker_test.py"},
+            {"type": "blob", "path": "tests/test_other.py"},
+            {"type": "blob", "path": "tests/pkg/test_service.py"},
+            {"type": "blob", "path": "README.md"},
+        ]}
+        with patch.object(watch_repositories, "request_json", return_value=tree) as request:
+            result = watch_repositories.fetch_test_candidates(
+                "acme/project", "token", "failed-sha", [{"filename": "src/worker.py"}],
+            )
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["python_test_file_count"], 4)
+        self.assertEqual({item["test_file"] for item in result["matches"]}, {
+            "tests/test_worker.py", "tests/worker_test.py",
+        })
+        self.assertEqual(result["execution"], "not_executed")
+        with patch.object(watch_repositories, "request_json", return_value=tree):
+            nested = watch_repositories.fetch_test_candidates(
+                "acme/project", "token", "failed-sha", [{"filename": "src/pkg/service.py"}],
+            )
+        self.assertIn("tests/pkg/test_service.py", {item["test_file"] for item in nested["matches"]})
+        self.assertEqual(request.call_args.args[0], "/repos/acme/project/git/trees/failed-sha")
+
+    def test_fetch_test_candidates_marks_truncated_repository_tree(self):
+        tree = {"truncated": True, "tree": [{"type": "blob", "path": "tests/test_worker.py"}]}
+        with patch.object(watch_repositories, "request_json", return_value=tree):
+            result = watch_repositories.fetch_test_candidates(
+                "acme/project", "token", "failed-sha", [{"filename": "worker.py"}],
+            )
+        self.assertEqual(result["status"], "partial_tree")
+        self.assertTrue(result["tree_truncated"])
+
+    def test_build_ci_incident_includes_diff_from_previous_success_to_failure(self):
+        run = {"id": 42, "workflow_id": 5, "name": "CI", "head_branch": "main",
+               "head_sha": "failed-sha", "created_at": "2026-12-07T10:00:00Z",
+               "html_url": "https://example.test/run/42"}
+        previous = {"run_id": 41, "head_sha": "good-sha", "url": "https://example.test/run/41"}
+        comparison = {"url": "https://example.test/compare/good...failed", "files_status": "complete",
+                      "files": [{"filename": "src/worker.py", "patch": None}]}
+        with patch.object(watch_repositories, "fetch_workflow_jobs", return_value=[]), patch.object(
+            watch_repositories, "fetch_previous_successful_run", return_value=previous
+        ), patch.object(watch_repositories, "fetch_commit_comparison", return_value=comparison) as compare, patch.object(
+            watch_repositories, "fetch_test_candidates", return_value={"status": "complete", "matches": []}
+        ):
+            incident = watch_repositories.build_ci_incident("acme/project", "token", run)
+        compare.assert_called_once_with("acme/project", "token", "good-sha", "failed-sha")
+        self.assertEqual(incident["commit_comparison"], comparison)
+        self.assertEqual(incident["commit_comparison_status"], "complete")
+        self.assertEqual(incident["test_candidate_status"], "complete")
+
+    def test_build_ci_incident_reports_commit_diff_failure_without_losing_prior_run(self):
+        run = {"id": 42, "workflow_id": 5, "head_sha": "failed-sha", "created_at": "2026-12-07T10:00:00Z"}
+        previous = {"run_id": 41, "head_sha": "good-sha", "url": "https://example.test/run/41"}
+        with patch.object(watch_repositories, "fetch_workflow_jobs", return_value=[]), patch.object(
+            watch_repositories, "fetch_previous_successful_run", return_value=previous
+        ), patch.object(
+            watch_repositories, "fetch_commit_comparison",
+            side_effect=watch_repositories.GitHubAPIError("compare unavailable"),
+        ):
+            incident = watch_repositories.build_ci_incident("acme/project", "token", run)
+        self.assertEqual(incident["previous_successful_run"], previous)
+        self.assertEqual(incident["commit_comparison_status"], "failed")
+        self.assertTrue(any("commit diff since previous success" in error for error in incident["evidence_errors"]))
+
+    def test_build_ci_incident_marks_partial_when_one_failed_job_log_is_unavailable(self):
+        jobs = [
+            {
+                "id": 101, "name": "unit-tests", "conclusion": "failure",
+                "steps": [{"name": "Run tests", "conclusion": "failure"}],
+            },
+            {
+                "id": 102, "name": "lint", "conclusion": "failure",
+                "steps": [{"name": "Run lint", "conclusion": "failure"}],
+            },
+        ]
+        run = {
+            "id": 42, "workflow_id": 5, "name": "CI", "head_branch": "main",
+            "head_sha": "abc123", "created_at": "2026-12-07T10:00:00Z",
+            "html_url": "https://example.test/run/42", "conclusion": "failure",
+        }
+        available_excerpt = {
+            "job": "unit-tests", "step": "Run tests", "file": "unit-tests.log",
+            "excerpt": "AssertionError", "status": "available", "redaction_status": "best_effort",
+        }
+        with patch.object(watch_repositories, "fetch_workflow_jobs", return_value=jobs), patch.object(
+            watch_repositories, "request_bytes", side_effect=[b"archive", watch_repositories.GitHubAPIError("log unavailable")]
+        ), patch.object(
+            watch_repositories, "extract_failed_log_excerpts", return_value=[available_excerpt]
+        ), patch.object(watch_repositories, "fetch_previous_successful_run", return_value=None):
+            incident = watch_repositories.build_ci_incident("acme/project", "token", run)
+
+        self.assertEqual(incident["logs_status"], "partial")
+        self.assertEqual(len(incident["log_excerpts"]), 1)
+        self.assertTrue(any("logs for job lint" in error for error in incident["evidence_errors"]))
+
+    def test_previous_successful_run_matches_same_workflow_and_branch_before_failure(self):
+        failed = {"id": 9, "workflow_id": 4, "head_branch": "main", "created_at": "2026-12-07T12:00:00Z"}
+        payload = {"workflow_runs": [
+            {"id": 10, "conclusion": "success", "created_at": "2026-12-07T13:00:00Z", "html_url": "later"},
+            {"id": 8, "conclusion": "success", "created_at": "2026-12-07T11:00:00Z", "head_sha": "abc", "head_branch": "main", "html_url": "prior"},
+        ]}
+        with patch.object(watch_repositories, "request_json", return_value=payload) as request:
+            previous = watch_repositories.fetch_previous_successful_run("acme/project", "token", failed)
+        self.assertEqual(previous["run_id"], 8)
+        self.assertEqual(previous["url"], "prior")
+        self.assertEqual(request.call_args.args[0], "/repos/acme/project/actions/workflows/4/runs")
+
+    def test_ci_alert_targets_only_configured_recipient_and_contains_evidence_links(self):
+        event = {
+            "repository": "acme/project", "url": "https://example.test/run/7",
+            "summary": {"workflow": "CI", "incident": {
+                "run_id": 7, "workflow": "CI", "run_url": "https://example.test/run/7",
+                "branch": "main", "head_sha": "abc123",
+                "failed_jobs": [{"name": "tests", "url": "https://example.test/job/8",
+                                  "failed_steps": [{"name": "unit tests"}]}],
+                "previous_successful_run": {"url": "https://example.test/run/6"},
+            }},
+        }
+        message = watch_repositories.format_ci_alert("1HazyOne707", event)
+        self.assertIn("@1HazyOne707", message)
+        self.assertIn("https://example.test/run/7", message)
+        self.assertIn("https://example.test/run/6", message)
+
+    def test_ci_alert_dry_run_previews_without_sending(self):
+        events = [{"kind": "workflow_failure", "summary": {"incident": {"run_id": 42}}}]
+        with patch.object(watch_repositories, "create_issue_comment") as send:
+            deliveries = watch_repositories.deliver_ci_alerts(
+                events, "token", "acme/project", 6, "acme", True
+            )
+        send.assert_not_called()
+        self.assertEqual(deliveries[0]["status"], "dry_run")
+        self.assertIn("@acme", deliveries[0]["preview"])
+
+    def test_ci_alert_delivery_failure_is_reported_without_dropping_incident(self):
+        events = [{"kind": "workflow_failure", "summary": {"incident": {"run_id": 42}}}]
+        with patch.object(
+            watch_repositories, "create_issue_comment",
+            side_effect=watch_repositories.GitHubAPIError("HTTP 403: forbidden"),
+        ):
+            deliveries = watch_repositories.deliver_ci_alerts(
+                events, "token", "acme/project", 6, "acme", False
+            )
+        self.assertEqual(len(events), 1)
+        self.assertEqual(deliveries[0]["status"], "failed")
+        self.assertIn("HTTP 403", deliveries[0]["error"])
+
     def test_record_event_deduplicates_same_updated_record(self):
         events = []
         seen = {}
@@ -88,7 +433,7 @@ class RepositoryWatcherTests(unittest.TestCase):
 
         with patch.object(watch_repositories, "collection", side_effect=fake_collection), patch.object(
             watch_repositories, "request_json", side_effect=fake_request
-        ):
+        ), patch.object(watch_repositories, "build_ci_incident", return_value={"run_id": 40, "jobs_status": "retrieved"}):
             events, errors, warnings, complete = watch_repositories.scan_repository("acme/project", "token", repo_state, 24)
             again, _, _, second_complete = watch_repositories.scan_repository("acme/project", "token", repo_state, 24)
 
@@ -122,26 +467,6 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertEqual(repo_state["last_successful_scan"], previous)
 
 
-    def test_truncated_actions_run_page_emits_warning_and_advances_checkpoint(self):
-        now = watch_repositories.utc_now()
-        repo_state = {"last_successful_scan": (now - timedelta(hours=1)).isoformat(), "seen": {}}
-        def fake_collection(path, token, params=None):
-            return []
-        def fake_request(path, token, params=None):
-            return {"total_count": 250, "workflow_runs": []}
-        with patch.object(watch_repositories, "collection", side_effect=fake_collection), patch.object(
-            watch_repositories, "request_json", side_effect=fake_request
-        ):
-            events, errors, warnings, complete = watch_repositories.scan_repository(
-                "acme/project", "token", repo_state, 24
-            )
-        self.assertTrue(complete)
-        self.assertEqual(events, [])
-        self.assertEqual(errors, [])
-        self.assertEqual(len(warnings), 1)
-        self.assertIn("newest 0 of 250", warnings[0])
-        self.assertGreaterEqual(watch_repositories.parse_time(repo_state["last_successful_scan"], now), now - timedelta(seconds=2))
-
     def test_actions_permission_error_is_reported_as_warning(self):
         now = watch_repositories.utc_now()
         repo_state = {"last_successful_scan": (now - timedelta(hours=1)).isoformat(), "seen": {}}
@@ -159,6 +484,146 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(len(warnings), 1)
         self.assertIn("workflow runs are not accessible", warnings[0])
+
+    def test_incident_artifact_index_maps_run_to_report_artifact_and_expires_old_entries(self):
+        now = watch_repositories.utc_now()
+        old = (now - timedelta(days=31)).isoformat()
+        state = {
+            "incident_index": {
+                "acme/old#1": {
+                    "repository": "acme/old", "run_id": "1", "watcher_run_id": "10",
+                    "artifact_name": "repository-activity-10", "observed_at": old,
+                }
+            }
+        }
+        events = [
+            {
+                "repository": "acme/project", "kind": "workflow_failure", "id": 42,
+                "summary": {"incident": {"run_id": 42}},
+            },
+            {"repository": "acme/project", "kind": "issue", "id": 7, "summary": {}},
+        ]
+
+        watch_repositories.record_incident_artifact_index(state, events, "98765", now)
+
+        self.assertNotIn("acme/old#1", state["incident_index"])
+        self.assertEqual(
+            state["incident_index"]["acme/project#42"],
+            {
+                "repository": "acme/project", "run_id": "42", "watcher_run_id": "98765",
+                "artifact_name": "repository-activity-98765", "observed_at": now.isoformat(),
+            },
+        )
+        self.assertEqual(len(state["incident_index"]), 1)
+
+    def test_incident_artifact_index_does_not_write_without_a_workflow_run_id(self):
+        state = {"incident_index": {}}
+        events = [{
+            "repository": "acme/project", "kind": "workflow_failure", "id": 42,
+            "summary": {"incident": {"run_id": 42}},
+        }]
+
+        watch_repositories.record_incident_artifact_index(state, events, "", watch_repositories.utc_now())
+
+        self.assertEqual(state["incident_index"], {})
+
+    def test_main_persists_incident_index_and_watcher_identity_in_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_file = root / "watcher-state.json"
+            output_dir = root / "watcher-report"
+            args = SimpleNamespace(
+                owner="acme", repositories=None, lookback_hours=24,
+                state_file=state_file, output_dir=output_dir,
+            )
+            event = {
+                "repository": "acme/project", "kind": "workflow_failure", "id": 42,
+                "updated_at": "2026-12-07T10:02:00Z", "occurred_at": "2026-12-07T10:00:00Z",
+                "url": "https://example.test/run/42",
+                "summary": {
+                    "name": "CI", "status": "completed", "conclusion": "failure",
+                    "branch": "main", "event": "push",
+                    "incident": {
+                        "run_id": 42, "workflow_id": 5, "workflow": "CI",
+                        "jobs_status": "retrieved", "logs_status": "retrieved",
+                        "failed_jobs": [], "log_excerpts": [],
+                        "previous_successful_run": None, "evidence_errors": [],
+                    },
+                },
+            }
+            with patch.dict(os.environ, {"GITHUB_TOKEN": "test-token", "GITHUB_RUN_ID": "98765"}), patch.object(
+                watch_repositories, "parse_args", return_value=args
+            ), patch.object(
+                watch_repositories, "discover_repositories",
+                return_value=([{"full_name": "acme/project"}], "public_owner_fallback"),
+            ), patch.object(
+                watch_repositories, "scan_repository", return_value=([event], [], [], True)
+            ):
+                result = watch_repositories.main()
+
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+            report = json.loads((output_dir / "watch-report.json").read_text(encoding="utf-8"))
+            self.assertEqual(result, 0)
+            self.assertEqual(state["schema_version"], "1.1")
+            self.assertEqual(
+                state["incident_index"]["acme/project#42"]["artifact_name"],
+                "repository-activity-98765",
+            )
+            self.assertEqual(report["schema_version"], "1.1")
+            self.assertEqual(report["watcher_run_id"], "98765")
+            self.assertEqual(report["artifact_retention_days"], 30)
+
+    def test_fetch_source_contexts_adds_static_python_structure_analysis(self):
+        import base64
+        source = "import pathlib\n\nclass Worker:\n    def run(self):\n        return pathlib.Path('.')\n"
+        payload = {"encoding": "base64", "size": len(source),
+                   "content": base64.b64encode(source.encode()).decode()}
+        excerpts = [{"job": "tests", "step": "pytest",
+                     "excerpt": 'File "/home/runner/work/project/project/src/worker.py", line 5, in run'}]
+        with patch.object(watch_repositories, "request_json", return_value=payload):
+            contexts = watch_repositories.fetch_source_contexts("acme/project", "token", "failed-sha", excerpts)
+        analysis = contexts[0]["source_analysis"]
+        self.assertEqual(analysis["status"], "parsed")
+        self.assertEqual([scope["name"] for scope in analysis["scope"]], ["Worker", "run"])
+        self.assertEqual(analysis["execution"], "not_executed")
+
+    def test_report_markdown_renders_commit_diff_and_source_context(self):
+        report = {
+            "owner": "acme", "generated_at": "2026-12-07T00:00:00Z", "repository_count": 1,
+            "discovery_scope": "authenticated_owner_public_only", "repositories": ["acme/project"],
+            "events": [{
+                "repository": "acme/project", "kind": "workflow_failure", "url": "https://example.test/run/42",
+                "summary": {"name": "CI", "incident": {
+                    "run_url": "https://example.test/run/42", "jobs_status": "retrieved",
+                    "logs_status": "retrieved", "previous_successful_run": {"url": "https://example.test/run/41"},
+                    "commit_comparison_status": "complete",
+                    "commit_comparison": {"url": "https://example.test/compare/good...failed", "files": [{
+                        "filename": "src/module.py", "status": "modified", "additions": 2,
+                        "deletions": 1, "patch": "@@ -1 +1 @@\n-old\n+new", "patch_status": "available",
+                    }]},
+                    "test_candidate_status": "complete", "test_candidates": {
+                        "python_test_file_count": 1, "matches": [{
+                            "source_file": "src/module.py", "test_file": "tests/test_module.py",
+                        }],
+                    },
+                    "source_context_status": "retrieved", "source_contexts": [{
+                        "path": "src/module.py", "line": 12,
+                        "source_url": "https://github.com/acme/project/blob/failed/src/module.py#L12",
+                        "excerpt": "12: raise RuntimeError()",
+                    }],
+                    "failed_jobs": [], "log_excerpts": [], "evidence_errors": [],
+                }},
+            }], "errors": [], "warnings": [],
+        }
+        markdown = watch_repositories.render_markdown(report)
+        self.assertIn("Commit comparison: https://example.test/compare/good...failed", markdown)
+        self.assertIn("`src/module.py` (modified; +2/-1)", markdown)
+        self.assertIn("```diff", markdown)
+        self.assertIn("Test candidate discovery: complete", markdown)
+        self.assertIn("`src/module.py` → `tests/test_module.py`", markdown)
+        self.assertIn("Source context: retrieved", markdown)
+        self.assertIn("#L12", markdown)
+        self.assertIn("12: raise RuntimeError()", markdown)
 
     def test_report_writes_json_and_markdown(self):
         report = {
