@@ -15,6 +15,10 @@ on:
         required: true
         default: '24'
         type: string
+      repositories:
+        description: Optional comma-separated allowlist (owner/repository); blank scans public owned repositories
+        required: false
+        type: string
 
 concurrency:
   group: repository-watcher
@@ -57,12 +61,14 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.WATCHER_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
           OWNER: ${{ github.event.inputs.owner || '1HazyOne707' }}
           LOOKBACK_HOURS: ${{ github.event.inputs.lookback_hours || '24' }}
+          SELECTED_REPOSITORIES: ${{ github.event.inputs.repositories || vars.WATCHED_REPOSITORIES || '' }}
         run: |
           python scripts/watch_repositories.py \
             --owner "$OWNER" \
             --lookback-hours "$LOOKBACK_HOURS" \
             --state-file "$RUNNER_TEMP/watcher-state.json" \
-            --output-dir watcher-report
+            --output-dir watcher-report \
+            ${SELECTED_REPOSITORIES:+--repositories "$SELECTED_REPOSITORIES"}
 
       - name: Add report to workflow summary
         if: always()
