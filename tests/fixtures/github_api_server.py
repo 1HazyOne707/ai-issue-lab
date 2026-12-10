@@ -303,6 +303,9 @@ class FixtureGitHubAPI:
                 if suffix == ["pulls", "8", "reviews"]:
                     self._json(200, [])
                     return
+                if suffix == ["pulls", "8", "comments"]:
+                    self._json(200, [])
+                    return
                 if suffix == ["pulls", "comments"]:
                     self._json(200, [])
                     return
