@@ -27,6 +27,23 @@ def _stable_id(symbol_id: str, kind: str, path: str, line: int,
     return hashlib.sha256(raw).hexdigest()[:24]
 
 
+def _always_terminates(statements: list[ast.stmt]) -> bool:
+    if not statements:
+        return False
+    last = statements[-1]
+    if isinstance(last, (ast.Return, ast.Raise)):
+        return True
+    if isinstance(last, ast.If):
+        return bool(last.orelse) and _always_terminates(last.body) and _always_terminates(last.orelse)
+    if isinstance(last, ast.Try):
+        if last.finalbody and _always_terminates(last.finalbody):
+            return True
+        return bool(last.handlers) and _always_terminates(last.body) and all(
+            _always_terminates(handler.body) for handler in last.handlers
+        ) and (not last.orelse or _always_terminates(last.orelse))
+    return False
+
+
 class _FunctionFlow:
     def __init__(self, symbol: dict[str, Any], source: str, path: str,
                  call_index: dict[tuple[str, int], list[dict[str, Any]]],
@@ -446,11 +463,15 @@ class _FunctionFlow:
                 "kind": parameter_kind,
             })
         self._block(function_node.body)
-        if not self.return_nodes:
+        if not _always_terminates(function_node.body):
             implicit = self._node("implicit_return", function_node, expression="implicit None")
             constant = self._node("constant", function_node, expression="None")
             self._edge(constant, implicit, "returned_value")
             self.return_nodes.append(implicit)
+        for nested_name in list(self.nested_closures):
+            self.nested_closures[nested_name] = {
+                key: set(value) for key, value in self.env.items()
+            }
         self.nodes.sort(key=lambda item: (
             item["source_location"]["line"], item["source_location"]["column"],
             item["kind"], item["id"],
@@ -468,7 +489,10 @@ class _FunctionFlow:
             "nodes": self.nodes,
             "edges": self.edges,
             "calls": self.calls,
-            "nested_closures": self.nested_closures,
+            "nested_closures": {
+                nested: {name: sorted(definitions) for name, definitions in environment.items()}
+                for nested, environment in self.nested_closures.items()
+            },
             "coverage": {
                 "status": "partial" if self.unsupported or self.limited else "complete",
                 "unsupported_flows": self.unsupported,
