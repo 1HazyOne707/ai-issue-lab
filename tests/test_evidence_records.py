@@ -71,6 +71,13 @@ class EvidenceRecordTests(unittest.TestCase):
         self.assertEqual(result["status"], "qualified")
         self.assertIn("evidence_stale", {item["code"] for item in result["issues"]})
 
+    def test_conflicting_interpretation_is_qualified_not_promoted_to_fact(self):
+        evidence = self.evidence("conflicting")
+        finding = self.finding("hypothesis", [evidence["evidence_id"]], level="medium")
+        result = evaluate_finding(finding, [evidence])
+        self.assertEqual(result["status"], "qualified")
+        self.assertIn("evidence_conflicting", {item["code"] for item in result["issues"]})
+
     def test_recommendations_are_separate_and_unsubstantiated_recommendations_are_qualified(self):
         recommendation = self.finding("recommendation")
         bundle = build_evidence_bundle(
