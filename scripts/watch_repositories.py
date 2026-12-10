@@ -1490,7 +1490,7 @@ def main() -> int:
                 repositories, discovery_scope, discovery_errors = select_repositories(
                     args.owner, token, selected,
                 )
-                if budget.exhausted:
+                if budget.exhausted or discovery_errors:
                     discovery_status = "partial"
             else:
                 try:
@@ -1567,7 +1567,7 @@ def main() -> int:
                 "events": events, "errors": errors, "warnings": warnings,
                 "budget": budget.snapshot(),
                 "scan_status": (
-                    "partial" if discovery_status != "complete" or deferred_repositories or errors or warnings or budget.exhausted
+                    "partial" if discovery_status != "complete" or discovery_errors or deferred_repositories or errors or warnings or budget.exhausted
                     else "complete"
                 ),
                 "alert_deliveries": [],
