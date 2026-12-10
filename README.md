@@ -56,6 +56,12 @@ The module graph consumes that versioned index and records repository-local modu
 
 See [the module graph contract](docs/module-graph.md) for the schema, CLI examples, and supported/unsupported cases. This is static evidence, not runtime dependency proof.
 
+### Multi-language repository intelligence
+
+The adapter contract combines the Python AST index with a narrowly scoped GitHub Actions workflow YAML adapter. Repository tree evidence showed Python source plus five workflow YAML files, but no additional general-purpose source language. The YAML adapter records jobs, steps, dependencies, actions, and literal Python script invocations while preserving run commands as opaque text.
+
+See [the language-adapter contract](docs/language-adapters.md) for the supported YAML subset, versioning, coverage, and exclusions. Each language adapter reports coverage independently.
+
 ### Revision-aware change-impact analysis
 
 The revision-paired analyzer compares two exact repository-index snapshots, classifies symbol additions/removals/changes and unique rename/relocation candidates, and traces direct/transitive candidate impact through module dependencies and indexed call chains. Missing revisions, ambiguous references, and incomplete indexes remain explicit. Test impact is included only when a symbol-to-test relationship source is supplied.
