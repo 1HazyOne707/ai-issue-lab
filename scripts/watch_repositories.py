@@ -406,8 +406,11 @@ def fetch_commit_comparison(
     if not base_sha or not head_sha:
         raise GitHubAPIError("commit comparison requires both base and head SHAs")
     files: list[dict[str, Any]] = []
+    commits: list[dict[str, Any]] = []
+    seen_commits: set[str] = set()
     comparison: dict[str, Any] | None = None
     files_status = "complete"
+    commits_status = "unavailable"
     for page in range(1, 4):
         payload = request_json(
             f"/repos/{full_name}/compare/{base_sha}...{head_sha}", token,
@@ -417,6 +420,27 @@ def fetch_commit_comparison(
             raise GitHubAPIError("commit comparison response is missing its files array")
         if comparison is None:
             comparison = payload
+        page_commits = payload.get("commits")
+        if isinstance(page_commits, list):
+            commits_status = "complete"
+            for item in page_commits:
+                if not isinstance(item, dict) or not isinstance(item.get("sha"), str):
+                    continue
+                sha = item["sha"]
+                if sha in seen_commits:
+                    continue
+                seen_commits.add(sha)
+                detail = item.get("commit") if isinstance(item.get("commit"), dict) else {}
+                author = detail.get("author") if isinstance(detail.get("author"), dict) else {}
+                committer = detail.get("committer") if isinstance(detail.get("committer"), dict) else {}
+                commits.append({
+                    "sha": sha,
+                    "url": item.get("html_url"),
+                    "message": redact_sensitive_text(str(detail.get("message") or ""))[:2000],
+                    "author_name": redact_sensitive_text(str(author.get("name") or "")),
+                    "author_date": author.get("date"),
+                    "committer_date": committer.get("date"),
+                })
         page_files = [item for item in payload["files"] if isinstance(item, dict)]
         for item in page_files:
             patch = item.get("patch")
@@ -440,6 +464,8 @@ def fetch_commit_comparison(
             break
         if page == 3:
             files_status = "partial_page_limit"
+            if len(page_commits or []) >= PAGE_SIZE:
+                commits_status = "partial_page_limit"
     assert comparison is not None
     return {
         "status": comparison.get("status"),
@@ -449,8 +475,54 @@ def fetch_commit_comparison(
         "ahead_by": comparison.get("ahead_by"),
         "behind_by": comparison.get("behind_by"),
         "total_commits": comparison.get("total_commits"),
+        "commits_status": commits_status,
+        "commits": commits,
         "files_status": files_status,
         "files": files,
+    }
+
+
+def rank_changed_file_candidates(
+    changed_files: list[dict[str, Any]],
+    log_excerpts: list[dict[str, Any]],
+    repository: str,
+) -> dict[str, Any]:
+    """Rank changed files only when exact paths occur in failed-log source locations."""
+    locations = extract_source_locations(log_excerpts, repository)
+    by_path: dict[str, list[dict[str, Any]]] = {}
+    for location in locations:
+        by_path.setdefault(location["path"], []).append(location)
+
+    ranked = []
+    unranked = []
+    for changed in changed_files:
+        filename = changed.get("filename")
+        if not isinstance(filename, str) or not filename:
+            continue
+        matches = by_path.get(filename, [])
+        if matches:
+            ranked.append({
+                "filename": filename,
+                "evidence": "exact_changed_file_path_in_failed_log_source_location",
+                "matched_reference_count": len(matches),
+                "source_locations": matches,
+                "certainty": "observed_path_overlap_not_causation",
+            })
+        else:
+            unranked.append({
+                "filename": filename,
+                "reason": "no_exact_failed_log_source_location_match",
+            })
+
+    ranked.sort(key=lambda item: (-item["matched_reference_count"], item["filename"]))
+    for rank, candidate in enumerate(ranked, start=1):
+        candidate["rank"] = rank
+    return {
+        "status": "ranked_candidates_available" if ranked else "insufficient_failure_path_evidence",
+        "ranking_basis": "exact_repository_relative_path_overlap_with_failed_log_source_locations",
+        "ranked_candidates": ranked,
+        "unranked_changed_files": sorted(unranked, key=lambda item: item["filename"]),
+        "causality_established": False,
     }
 
 
@@ -550,6 +622,25 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
         incident["comparison_status"] = "failed"
         incident["commit_comparison_status"] = "not_attempted"
         incident["evidence_errors"].append(f"previous successful run comparison: {exc}")
+
+    if not incident.get("previous_successful_run"):
+        incident["regression_attribution_status"] = "insufficient_history_no_prior_successful_run"
+        incident["regression_file_candidates"] = {
+            "status": "insufficient_history", "ranked_candidates": [],
+            "unranked_changed_files": [], "causality_established": False,
+        }
+    elif not isinstance(incident.get("commit_comparison"), dict):
+        incident["regression_attribution_status"] = "unavailable_commit_comparison"
+        incident["regression_file_candidates"] = {
+            "status": "comparison_unavailable", "ranked_candidates": [],
+            "unranked_changed_files": [], "causality_established": False,
+        }
+    else:
+        incident["regression_file_candidates"] = rank_changed_file_candidates(
+            incident["commit_comparison"].get("files", []),
+            incident.get("log_excerpts", []), full_name,
+        )
+        incident["regression_attribution_status"] = incident["regression_file_candidates"]["status"]
     return incident
 
 
@@ -910,7 +1001,15 @@ def render_markdown(report: dict[str, Any]) -> str:
                 commit_comparison = incident.get("commit_comparison")
                 if isinstance(commit_comparison, dict):
                     lines.extend([f"- Commit comparison: {commit_comparison.get('url') or 'URL unavailable'}",
+                                  f"- Commits in revision window: {len(commit_comparison.get('commits', []))} ({commit_comparison.get('commits_status', 'unknown')})",
                                   f"- Changed files: {len(commit_comparison.get('files', []))}"])
+                    for commit in commit_comparison.get("commits", []):
+                        message = commit.get("message", "").splitlines()
+                        summary = message[0] if message else "message unavailable"
+                        lines.append(
+                            f"  - Commit {commit.get('sha', '')[:12]}: {summary} "
+                            f"({commit.get('author_date') or 'date unavailable'})"
+                        )
                     for changed_file in commit_comparison.get("files", []):
                         lines.append(
                             f"  - `{changed_file.get('filename')}` ({changed_file.get('status')}; "
@@ -921,6 +1020,17 @@ def render_markdown(report: dict[str, Any]) -> str:
                             lines.extend(["", "    ```diff", *[f"    {line}" for line in patch.splitlines()], "    ```"])
                         elif changed_file.get("patch_status") == "not_provided":
                             lines.append("    - Diff hunk not supplied by GitHub; use the file link above.")
+                candidates = incident.get("regression_file_candidates")
+                lines.append(f"- Regression attribution: {incident.get('regression_attribution_status', 'not_attempted')}")
+                if isinstance(candidates, dict):
+                    lines.append("- Ranked changed-file candidates (path overlap is evidence, not proof):")
+                    for candidate in candidates.get("ranked_candidates", []):
+                        lines.append(
+                            f"  - Rank {candidate['rank']}: {candidate['filename']} "
+                            f"({candidate['matched_reference_count']} failed-log source reference(s))"
+                        )
+                    for candidate in candidates.get("unranked_changed_files", []):
+                        lines.append(f"  - Unranked: {candidate['filename']} ({candidate['reason']})")
                 lines.append(f"- Test candidate discovery: {incident.get('test_candidate_status', 'not_attempted')}")
                 test_candidates = incident.get("test_candidates")
                 if isinstance(test_candidates, dict):
