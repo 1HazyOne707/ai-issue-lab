@@ -231,7 +231,7 @@ def coverage_record(
             "source_mode": source_mode,
             "collected_at": collected_at,
             "source_timestamp": source_timestamp,
-            "age_hours": round(source_age, 3) if source_age is not None else None,
+            "source_age_hours": round(source_age, 3) if source_age is not None else None,
             "status": freshness_status,
             "stale_after_hours": stale_after_hours,
         },
@@ -582,7 +582,6 @@ def collect_agent_findings(
         findings, metadata = extract_typed_findings(
             report, full_name, artifact, stale_after_hours,
         )
-        freshness = metadata["freshness_status"]
         return {
             "items": findings,
             **coverage_record(
@@ -768,7 +767,7 @@ def render_markdown(dashboard: dict[str, Any]) -> str:
                 f"### {category_name.replace('_', ' ').title()}",
                 f"- Coverage: {coverage['status']} ({coverage['item_count']} item(s))",
                 f"- Source mode: {freshness['source_mode']}",
-                f"- Freshness: {freshness['status']} (age hours: {freshness['age_hours']})",
+                f"- Freshness: {freshness['status']} (source age hours: {freshness['source_age_hours']})",
                 f"- Source: {category.get('source_url') or 'unavailable'}",
             ])
             if coverage.get("next_page"):
@@ -832,7 +831,7 @@ def render_html(dashboard: dict[str, Any]) -> str:
                 f"<article><h3>{esc(name.replace('_', ' ').title())}</h3>"
                 f"<p><strong>{esc(coverage['status'])}</strong> · {esc(coverage['item_count'])} item(s)</p>"
                 f"<p>Source: {esc(freshness['source_mode'])} · Freshness: {esc(freshness['status'])} "
-                f"(age h: {esc(freshness['age_hours'])})</p>"
+                f"(source age h: {esc(freshness['source_age_hours'])})</p>"
                 f"<p><a href='{esc(category.get('source_url'))}'>Open source</a></p>"
                 f"<ul>{''.join(items) or '<li>No records in this snapshot.</li>'}</ul></article>"
             )
