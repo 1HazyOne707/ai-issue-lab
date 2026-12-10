@@ -31,8 +31,8 @@ class GitHubAPIBudgetTests(unittest.TestCase):
         self.assertEqual(repo_error.exception.resource, "repositories")
 
     def test_elapsed_budget_stops_further_work(self):
-        budget = ScanBudget(max_elapsed_seconds=1)
         with patch("scripts.github_api.time.monotonic", side_effect=[10.0, 12.0]):
+            budget = ScanBudget(max_elapsed_seconds=1)
             with self.assertRaises(ScanBudgetExceeded) as error:
                 budget.consume_request()
         self.assertEqual(error.exception.resource, "elapsed_time")
@@ -79,8 +79,8 @@ class GitHubAPIBudgetTests(unittest.TestCase):
         )
 
     def test_rate_limit_wait_is_deferred_if_it_exceeds_remaining_time(self):
-        budget = ScanBudget(max_elapsed_seconds=1)
-        with patch("scripts.github_api.time.monotonic", side_effect=[0.0, 0.0, 0.5]):
+        with patch("scripts.github_api.time.monotonic", side_effect=[0.0, 0.0]):
+            budget = ScanBudget(max_elapsed_seconds=1)
             with self.assertRaises(ScanBudgetExceeded) as error:
                 budget.wait_for_rate_limit(2)
         self.assertEqual(error.exception.resource, "rate_limit_wait")
