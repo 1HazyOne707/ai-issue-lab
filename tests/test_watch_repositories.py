@@ -776,6 +776,8 @@ class RepositoryWatcherTests(unittest.TestCase):
             args = SimpleNamespace(
                 owner="acme", repositories=None, lookback_hours=24,
                 state_file=state_file, output_dir=output_dir,
+                max_requests=1200, max_pages=400, max_repositories=50,
+                max_elapsed_seconds=540,
             )
             event = {
                 "repository": "acme/project", "kind": "workflow_failure", "id": 42,
@@ -810,7 +812,9 @@ class RepositoryWatcherTests(unittest.TestCase):
                 state["incident_index"]["acme/project#42"]["artifact_name"],
                 "repository-activity-98765",
             )
-            self.assertEqual(report["schema_version"], "1.1")
+            self.assertEqual(report["schema_version"], "1.2")
+            self.assertEqual(report["budget"]["used"]["repositories"], 1)
+            self.assertEqual(report["scan_status"], "complete")
             self.assertEqual(report["watcher_run_id"], "98765")
             self.assertEqual(report["artifact_retention_days"], 30)
 
