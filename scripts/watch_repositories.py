@@ -17,6 +17,10 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 from scripts.code_intelligence import analyze_python_source
+from scripts.github_api import (
+    RateLimitDeferred, ScanBudget, ScanBudgetExceeded, current_budget,
+    open_response_with_rate_limit_retry, read_response_with_rate_limit_retry, use_budget,
+)
 from scripts.evidence_records import build_evidence_bundle, build_evidence_record, build_finding
 
 API_ROOT = "https://api.github.com"
@@ -68,8 +72,9 @@ def request_json(path: str, token: str, params: dict[str, Any] | None = None) ->
         },
     )
     try:
-        with urlopen(request, timeout=30) as response:
-            payload = response.read()
+        payload = read_response_with_rate_limit_retry(request, timeout=30, opener=urlopen)
+    except (ScanBudgetExceeded, RateLimitDeferred):
+        raise
     except HTTPError as exc:
         try:
             message = json.loads(exc.read().decode("utf-8")).get("message", "unknown API error")
@@ -96,7 +101,7 @@ def request_bytes(path: str, token: str) -> bytes:
         },
     )
     try:
-        with urlopen(request, timeout=45) as response:
+        with open_response_with_rate_limit_retry(request, timeout=45, opener=urlopen) as response:
             declared_length = response.headers.get("Content-Length")
             if declared_length:
                 try:
@@ -113,6 +118,9 @@ def request_bytes(path: str, token: str) -> bytes:
                 total += len(chunk)
                 if total > MAX_LOG_ARCHIVE_BYTES:
                     raise GitHubAPIError("workflow log archive exceeds the download size limit")
+                budget = current_budget()
+                if budget is not None:
+                    budget._check_time()
                 chunks.append(chunk)
             return b"".join(chunks)
     except HTTPError as exc:
