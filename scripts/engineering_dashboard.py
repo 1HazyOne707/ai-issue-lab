@@ -79,6 +79,8 @@ def schema_version_at_least(value: Any, minimum: str) -> bool:
 
 
 def source_code_url(repository: str, commit_sha: Any, path: Any, line: Any) -> str | None:
+    if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repository):
+        return None
     if not isinstance(commit_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", commit_sha):
         return None
     if not isinstance(path, str) or not path or path.startswith("/") or "\\" in path:
@@ -88,7 +90,7 @@ def source_code_url(repository: str, commit_sha: Any, path: Any, line: Any) -> s
     if not isinstance(line, int) or isinstance(line, bool) or line < 1:
         return None
     encoded_path = quote(path, safe="/._-")
-    return f"https://github.com/{repository}/blob/{commit_sha}/{encoded_path}#L{line}"
+    return safe_github_url(f"https://github.com/{repository}/blob/{commit_sha}/{encoded_path}#L{line}")
 
 
 def markdown_escape(value: Any) -> str:
