@@ -738,10 +738,14 @@ class RepositoryWatcherTests(unittest.TestCase):
             _, errors, warnings, complete = watch_repositories.scan_repository(
                 "acme/project", "token", repo_state, 24
             )
-        self.assertTrue(complete)
+        self.assertFalse(complete)
         self.assertEqual(errors, [])
         self.assertEqual(len(warnings), 1)
         self.assertIn("workflow runs are not accessible", warnings[0])
+        self.assertEqual(
+            repo_state["last_successful_scan"],
+            (now - timedelta(hours=1)).isoformat(),
+        )
 
     def test_incident_artifact_index_maps_run_to_report_artifact_and_expires_old_entries(self):
         now = watch_repositories.utc_now()
