@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - 'scripts/repository_index.py'
+      - 'scripts/module_graph.py'
+      - 'tests/test_module_graph.py'
       - 'tests/test_repository_index.py'
       - '.github/workflows/repository-index.yml'
   push:
