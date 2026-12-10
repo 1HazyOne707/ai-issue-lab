@@ -1196,6 +1196,7 @@ def scan_repository(
             complete = False
     except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred) as exc:
         if "HTTP 403" in str(exc) or "HTTP 404" in str(exc):
+            complete = False
             warnings.append(f"workflow runs are not accessible with this token: {exc}")
             runs = []
         else:
