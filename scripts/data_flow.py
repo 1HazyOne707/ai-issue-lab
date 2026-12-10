@@ -14,7 +14,7 @@ from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
 
-from scripts.control_flow import build_control_flow
+from scripts.control_flow import SCHEMA_VERSION as CONTROL_FLOW_SCHEMA_VERSION, build_control_flow
 
 SCHEMA_VERSION = "1.0"
 SUPPORTED_INDEX_SCHEMAS = {"1.0", "1.1"}
@@ -122,6 +122,8 @@ class _FunctionFlow:
             for definition in sorted(self.closure_env[name]):
                 self._edge(definition, read, "closure_read", "candidate")
         else:
+            unknown = self._node("unknown_input", node, name, f"unresolved input: {name}")
+            self._edge(unknown, read, "unknown_source", "unknown")
             self.unsupported.append({
                 "path": self.path, "line": self._location(node)["line"],
                 "kind": "unbound_or_external_read", "name": name,
@@ -170,22 +172,18 @@ class _FunctionFlow:
         self.env[key] = {definition}
 
     def _call(self, expression: ast.Call) -> list[str]:
-        arg_sources: list[list[str]] = []
-        for argument in expression.args:
-            arg_sources.append(self._expr(argument))
-        keyword_names: list[str | None] = []
-        for keyword in expression.keywords:
-            arg_sources.append(self._expr(keyword.value))
-            keyword_names.append(keyword.arg)
+        argument_expressions = list(expression.args) + [keyword.value for keyword in expression.keywords]
+        argument_names: list[str | None] = [None] * len(expression.args) + [keyword.arg for keyword in expression.keywords]
+        arg_sources = [self._expr(argument) for argument in argument_expressions]
         call_text = self._text(expression.func)
         call_node = self._node("call", expression, expression=call_text)
         argument_nodes: list[str] = []
         for index, sources in enumerate(arg_sources):
-            keyword_name = keyword_names[index - len(expression.args)] if index >= len(expression.args) else None
+            argument_name = argument_names[index]
             arg_node = self._node(
-                "call_argument", expression,
-                name=keyword_name if keyword_name else str(index),
-                expression=f"argument {index}: {self._text(expression.args[index])}" if index < len(expression.args) else f"keyword {keyword_name}",
+                "call_argument", argument_expressions[index],
+                name=argument_name if argument_name else str(index),
+                expression=f"argument {index}: {self._text(argument_expressions[index])}",
             )
             for source in sorted(set(sources)):
                 self._edge(source, arg_node, "argument_value")
@@ -195,14 +193,16 @@ class _FunctionFlow:
         records = self.call_index.get((self.path, expression.lineno), [])
         matching = [record for record in records if record.get("expression") == call_text]
         record = matching.pop(0) if matching else None
+        resolution = record.get("resolution", "unresolved") if record else "unresolved"
         result_node = self._node("call_result", expression, expression=call_text)
-        self._edge(call_node, result_node, "call_produces_result", "candidate")
+        certainty = "candidate" if resolution in ("resolved", "ambiguous") else "unknown"
+        self._edge(call_node, result_node, "call_produces_result", certainty)
         self.calls.append({
             "call_node": call_node, "result_node": result_node,
             "argument_nodes": argument_nodes,
-            "keyword_names": keyword_names,
+            "argument_names": argument_names,
             "candidate_symbol_ids": sorted(record.get("candidate_symbol_ids", [])) if record else [],
-            "resolution": record.get("resolution", "unresolved") if record else "unresolved",
+            "resolution": resolution,
             "has_star_arguments": any(isinstance(arg, ast.Starred) for arg in expression.args)
                 or any(keyword.arg is None for keyword in expression.keywords),
             "source_location": self._location(expression),
@@ -244,10 +244,12 @@ class _FunctionFlow:
         for source in sorted(set(child_sources)):
             self._edge(source, transform, "transforms")
         if not child_sources:
+            unknown = self._node("unknown_expression_input", expression, expression_type := type(expression).__name__, self._text(expression))
+            self._edge(unknown, transform, "unknown_expression_source", "unknown")
             self.unsupported.append({
                 "path": self.path, "line": self._location(expression)["line"],
                 "kind": "expression_without_resolved_inputs",
-                "expression_type": type(expression).__name__,
+                "expression_type": expression_type,
             })
         return [transform]
 
@@ -259,12 +261,16 @@ class _FunctionFlow:
             definitions = set().union(*(env.get(name, set()) for env in environments))
             if not definitions:
                 continue
-            if len(definitions) == 1:
+            missing_path = any(name not in env for env in environments)
+            if len(definitions) == 1 and not missing_path:
                 merged[name] = definitions
                 continue
             join = self._node(kind, node, name, f"join {name}")
             for definition in sorted(definitions):
                 self._edge(definition, join, kind, "candidate")
+            if missing_path:
+                unknown = self._node("unknown_path_value", node, name, f"{name} may be undefined on another path")
+                self._edge(unknown, join, kind, "unknown")
             merged[name] = {join}
         self.env = merged
 
@@ -301,8 +307,8 @@ class _FunctionFlow:
             for source in sources:
                 self._edge(source, returned, "returned_value")
             if not sources:
-                unknown = self._node("unknown_return", statement, expression="implicit/empty return")
-                self._edge(unknown, returned, "unknown_return_value", "unknown")
+                constant = self._node("constant", statement, expression="None")
+                self._edge(constant, returned, "returned_value")
             self.return_nodes.append(returned)
             return
         if isinstance(statement, ast.If):
@@ -429,10 +435,12 @@ class _FunctionFlow:
                 "name": argument.arg, "position": position, "node": parameter,
                 "kind": "variadic" if argument in (args.vararg, args.kwarg) else "positional_or_keyword",
             })
-        for name, definitions in self.closure_env.items():
-            if name not in self.env:
-                self.env[name] = set(definitions)
         self._block(function_node.body)
+        if not self.return_nodes:
+            implicit = self._node("implicit_return", function_node, expression="implicit None")
+            constant = self._node("constant", function_node, expression="None")
+            self._edge(constant, implicit, "returned_value")
+            self.return_nodes.append(implicit)
         self.nodes.sort(key=lambda item: (
             item["source_location"]["line"], item["source_location"]["column"],
             item["kind"], item["id"],
@@ -588,7 +596,7 @@ def build_data_flow(
         "schema_version": SCHEMA_VERSION,
         "repository": {"id": repository_id, "name": index_data.get("repository", {}).get("name"), "revision": revision},
         "source_index_schema_version": index_data["schema_version"],
-        "control_flow_schema_version": "1.1",
+        "control_flow_schema_version": CONTROL_FLOW_SCHEMA_VERSION,
         "analysis": "static_interprocedural_data_flow",
         "execution": "not_executed",
         "functions": function_results,
