@@ -73,7 +73,9 @@ class ScanBudget:
 
     @property
     def exhausted(self) -> bool:
-        return self.exhausted_reason is not None or self.remaining_seconds <= 0
+        if self.remaining_seconds <= 0 and self.exhausted_reason is None:
+            self.exhausted_reason = "elapsed_time"
+        return self.exhausted_reason is not None
 
     def _check_time(self) -> None:
         if self.remaining_seconds <= 0:
