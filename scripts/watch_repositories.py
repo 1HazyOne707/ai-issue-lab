@@ -1122,14 +1122,22 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Owner: `{report['owner']}`",
         f"- Generated: `{report['generated_at']}`",
         f"- Repositories discovered: {report['repository_count']}",
+        f"- Repositories scanned: {report.get('scanned_repository_count', report['repository_count'])}",
+        f"- Scan status: {report.get('scan_status', 'unknown')}",
         f"- New events: {len(report['events'])}",
         f"- Repository discovery scope: `{report['discovery_scope']}`",
         f"- Repositories with incomplete scans: {len(report['errors'])}",
-        f"- Collection warnings: {len(report['warnings'])}", "",
+        f"- Collection warnings: {len(report['warnings'])}",
+        f"- Budget used: {json.dumps((report.get('budget') or {}).get('used', {}), sort_keys=True)}", "",
     ]
+    scanned_repositories = report.get("scanned_repositories", report["repositories"])
     lines.extend(["## Repositories scanned", ""])
-    lines.extend(f"- `{name}`" for name in report["repositories"])
+    lines.extend(f"- `{name}`" for name in scanned_repositories)
     lines.append("")
+    if report.get("deferred_repositories"):
+        lines.extend(["## Deferred repositories", ""])
+        lines.extend(f"- `{name}`" for name in report["deferred_repositories"])
+        lines.append("")
     if report["events"]:
         lines.extend(["## New activity", ""])
         for event in report["events"]:
