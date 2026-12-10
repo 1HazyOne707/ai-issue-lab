@@ -570,8 +570,8 @@ class RepositoryWatcherTests(unittest.TestCase):
             )
         self.assertEqual(previous["run_id"], 8)
         self.assertEqual(previous["url"], "prior-run")
-        self.assertIn("page=1", str(request.call_args_list[0].args[2]))
-        self.assertIn("page=2", str(request.call_args_list[1].args[2]))
+        self.assertEqual(request.call_args_list[0].args[2]["page"], 1)
+        self.assertEqual(request.call_args_list[1].args[2]["page"], 2)
 
     def test_previous_successful_run_page_budget_reports_incomplete_history(self):
         failed = {
