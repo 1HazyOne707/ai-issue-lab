@@ -67,6 +67,8 @@ class LanguageAdapterTests(unittest.TestCase):
                 "      - name: Analyze\n"
                 "        run: |\n"
                 "          python scripts/analyze.py --check\n"
+                "      - run: |\n"
+                "          python scripts/analyze.py --direct\n"
             ),
             "scripts/analyze.py": "def main(): return 1\n",
         })
