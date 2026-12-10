@@ -58,7 +58,7 @@ See [the module graph contract](docs/module-graph.md) for the schema, CLI exampl
 
 ### Python control-flow analysis
 
-The deterministic control-flow skill builds per-function AST graphs from the repository index and the matching source revision. It represents branches, loops, returns, raises, exception handlers, `else` and `finally` paths, and source locations. Potential exception edges are explicitly marked as possibilities, not runtime proof. Nested functions receive separate graphs; unsupported constructs and partial source coverage remain visible.
+The deterministic control-flow skill builds per-function AST graphs from the repository index and the matching source revision. It represents branches, loops, returns, raises, exception handlers, `else` and `finally` paths, and source locations on every node and edge. `assert` has explicit pass/failure paths. Potential exception edges are explicitly marked as possibilities, not runtime proof. Nested functions receive separate graphs; unsupported AST statements and partial source coverage remain visible. The edge-provenance contract is versioned as schema 1.1.
 
 See [the control-flow contract](docs/control-flow.md) for invocation, supported constructs, and limitations. This analysis does not execute target code or claim runtime reachability.
 
