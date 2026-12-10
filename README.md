@@ -62,6 +62,12 @@ The deterministic control-flow skill builds per-function AST graphs from the rep
 
 See [the control-flow contract](docs/control-flow.md) for invocation, supported constructs, and limitations. This analysis does not execute target code or claim runtime reachability.
 
+### Python data-flow analysis
+
+The deterministic data-flow skill traces supported local assignments, reads, parameters, returns, branch/loop joins, selected attributes, closure reads, and candidate interprocedural call relationships. It supports bounded forward/backward slices by node, symbol, or source location. Ambiguous and dynamic paths remain candidate or unknown; it does not claim runtime taint or dispatch proof.
+
+See [the data-flow contract](docs/data-flow.md) for invocation, limits, provenance, and unsupported cases. The analyzer consumes repository-index and control-flow identities and never executes target code.
+
 ### CI source investigation
 
 For a failed Actions run, the watcher now attempts to:
