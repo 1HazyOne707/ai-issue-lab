@@ -163,14 +163,13 @@ class _FunctionCFG:
             if exception_targets:
                 for target in exception_targets:
                     self._edge(node, target, "raise_to_handler")
-            target = self._route(
-                unhandled_exception or self.exit_id, loop, (), unhandled_exception or self.exit_id,
-                finalizers,
-            )
+            target = unhandled_exception or self.exit_id
             self._edge(node, target, "raise_unhandled")
             return node
 
         if isinstance(statement, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+            if type(statement).__name__ == "TryStar":
+                self.unsupported.append({"path": self.path, "line": line, "kind": "TryStar"})
             finalizers_with_current = finalizers + ((statement.finalbody,) if statement.finalbody else ())
             normal_successor = successor
             if statement.finalbody:
@@ -224,7 +223,7 @@ class _FunctionCFG:
                     unhandled_exception, finalizers,
                 )
                 self._edge(dispatch, case_entry, "match_case:" + pattern[:160])
-                if isinstance(case.pattern, ast.MatchAs) and case.pattern.pattern is None and case.pattern.name is None:
+                if isinstance(case.pattern, ast.MatchAs) and case.pattern.pattern is None:
                     has_irrefutable = True
             if not has_irrefutable:
                 self._edge(dispatch, successor, "match_no_case")
@@ -344,7 +343,10 @@ def build_control_flow(
         "execution": "not_executed",
         "functions": functions,
         "coverage": {
-            "status": "partial" if file_errors or any(f["coverage"]["status"] != "complete" for f in functions) else "complete",
+            "status": "partial" if (
+                file_errors or index_data.get("coverage", {}).get("status") != "complete"
+                or any(f["coverage"]["status"] != "complete" for f in functions)
+            ) else "complete",
             "source_index_status": index_data.get("coverage", {}).get("status", "unknown"),
             "file_errors": sorted(file_errors, key=lambda item: (item.get("path", ""), item.get("line", 0))),
             "potential_exception_edges_are_not_runtime_proof": True,
