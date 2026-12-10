@@ -504,6 +504,7 @@ def extract_typed_findings(
     findings: list[dict[str, Any]] = []
     bundle_count = 0
     unsupported_bundle_count = 0
+    invalid_bundle_count = 0
     for event in report.get("events", []):
         if not isinstance(event, dict) or str(event.get("repository", "")).casefold() != repository.casefold():
             continue
@@ -515,15 +516,20 @@ def extract_typed_findings(
         if bundle.get("schema_version") != "1.0":
             unsupported_bundle_count += 1
             continue
+        if any(not isinstance(bundle.get(name), list) for name in (
+            "evidence", "observations", "interpretations", "recommendations", "evaluations",
+        )):
+            invalid_bundle_count += 1
+            continue
         bundle_count += 1
         evaluations = {
             item.get("finding_id"): item
-            for item in bundle.get("evaluations", [])
+            for item in bundle["evaluations"]
             if isinstance(item, dict) and isinstance(item.get("finding_id"), str)
         }
         evidence_by_id = {
             item.get("evidence_id"): item
-            for item in bundle.get("evidence", [])
+            for item in bundle["evidence"]
             if isinstance(item, dict) and isinstance(item.get("evidence_id"), str)
         }
         allowed_types = {
@@ -597,11 +603,14 @@ def extract_typed_findings(
         coverage_status = (
             "unsupported_schema"
             if unsupported_bundle_count or not schema_version_at_least(report.get("schema_version"), "1.2")
+            else "invalid_bundle" if invalid_bundle_count
             else "no_typed_findings"
         )
     return findings, {
         "coverage_status": coverage_status,
         "bundle_count": bundle_count,
+        "unsupported_bundle_count": unsupported_bundle_count,
+        "invalid_bundle_count": invalid_bundle_count,
         "finding_count": len(findings),
         "source_mode": "cached_artifact",
         "artifact_created_at": created_at,
