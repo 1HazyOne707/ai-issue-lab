@@ -213,6 +213,12 @@ def coverage_record(
     stale_after_hours: float = 24,
 ) -> dict[str, Any]:
     source_age = age_hours(source_timestamp or collected_at)
+    freshness_status = (
+        "live" if source_mode == "live"
+        else "stale" if source_age is not None and source_age > stale_after_hours
+        else "cached_fresh" if source_mode == "cached_artifact" and source_age is not None
+        else "unknown"
+    )
     return {
         "coverage": {
             "status": status,
@@ -226,11 +232,7 @@ def coverage_record(
             "collected_at": collected_at,
             "source_timestamp": source_timestamp,
             "age_hours": round(source_age, 3) if source_age is not None else None,
-            "status": (
-                "stale" if source_age is not None and source_age > stale_after_hours
-                else "fresh" if source_age is not None
-                else "unknown"
-            ),
+            "status": freshness_status,
             "stale_after_hours": stale_after_hours,
         },
     }
@@ -379,14 +381,22 @@ def find_latest_watcher_artifact(full_name: str, token: str) -> dict[str, Any] |
     budget = current_budget()
     max_pages = budget.max_pages if budget is not None else 100
     for page in range(1, max_pages + 1):
-        if budget is not None:
-            budget.consume_page()
-        payload = request_json(
-            f"/repos/{full_name}/actions/artifacts", token,
-            {"per_page": PAGE_SIZE, "page": page},
-        )
+        try:
+            if budget is not None:
+                budget.consume_page()
+            payload = request_json(
+                f"/repos/{full_name}/actions/artifacts", token,
+                {"per_page": PAGE_SIZE, "page": page},
+            )
+        except (ScanBudgetExceeded, GitHubAPIError) as exc:
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            raise
         if not isinstance(payload, dict) or not isinstance(payload.get("artifacts"), list):
-            raise GitHubAPIError("artifact listing response is missing artifacts array")
+            exc = GitHubAPIError("artifact listing response is missing artifacts array")
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            raise exc
         matches = [
             item for item in payload["artifacts"]
             if isinstance(item, dict)
@@ -447,16 +457,26 @@ def extract_typed_findings(
     now = now or utc_now()
     created_at = artifact.get("created_at")
     age = age_hours(created_at, now)
-    freshness_status = "stale" if age is not None and age > stale_after_hours else "fresh" if age is not None else "unknown"
+    freshness_status = "stale" if age is not None and age > stale_after_hours else "cached_fresh" if age is not None else "unknown"
+    workflow_run = artifact.get("workflow_run") if isinstance(artifact.get("workflow_run"), dict) else {}
+    workflow_run_id = workflow_run.get("id")
+    artifact_run_url = workflow_run.get("html_url") or (
+        f"https://github.com/{repository}/actions/runs/{workflow_run_id}"
+        if isinstance(workflow_run_id, int) else None
+    )
     findings: list[dict[str, Any]] = []
     bundle_count = 0
+    unsupported_bundle_count = 0
     for event in report.get("events", []):
-        if not isinstance(event, dict) or event.get("repository") != repository:
+        if not isinstance(event, dict) or str(event.get("repository", "")).casefold() != repository.casefold():
             continue
         summary = event.get("summary") if isinstance(event.get("summary"), dict) else {}
         incident = summary.get("incident") if isinstance(summary.get("incident"), dict) else {}
         bundle = incident.get("finding_bundle")
         if not isinstance(bundle, dict):
+            continue
+        if bundle.get("schema_version") != "1.0":
+            unsupported_bundle_count += 1
             continue
         bundle_count += 1
         evaluations = {
@@ -464,12 +484,29 @@ def extract_typed_findings(
             for item in bundle.get("evaluations", [])
             if isinstance(item, dict) and isinstance(item.get("finding_id"), str)
         }
-        for category in ("observations", "interpretations", "recommendations"):
+        allowed_types = {
+            "observations": {"observation", "verified_outcome"},
+            "interpretations": {"derived_result", "hypothesis"},
+            "recommendations": {"recommendation"},
+        }
+        for category, accepted_types in allowed_types.items():
             records = bundle.get(category, [])
             if not isinstance(records, list):
                 continue
             for finding in records:
-                if not isinstance(finding, dict) or not isinstance(finding.get("finding_id"), str):
+                if (
+                    not isinstance(finding, dict)
+                    or not isinstance(finding.get("finding_id"), str)
+                    or not isinstance(finding.get("claim"), str)
+                    or finding.get("finding_type") not in accepted_types
+                ):
+                    continue
+                confidence = finding.get("confidence") if isinstance(finding.get("confidence"), dict) else {}
+                refs = finding.get("evidence_refs", [])
+                limitations = finding.get("limitations", [])
+                if not isinstance(refs, list) or any(not isinstance(ref, str) for ref in refs):
+                    continue
+                if not isinstance(limitations, list) or any(not isinstance(item, str) for item in limitations):
                     continue
                 evaluation = evaluations.get(finding["finding_id"], {})
                 findings.append({
@@ -478,13 +515,13 @@ def extract_typed_findings(
                     "finding_id": finding["finding_id"],
                     "finding_type": finding.get("finding_type"),
                     "claim": finding.get("claim"),
-                    "confidence": finding.get("confidence"),
-                    "evidence_refs": finding.get("evidence_refs", []),
-                    "limitations": finding.get("limitations", []),
+                    "confidence": confidence,
+                    "evidence_refs": refs,
+                    "limitations": limitations,
                     "validation_status": evaluation.get("status", "not_evaluated"),
                     "causality_established": bool(evaluation.get("causality_established", False)),
                     "source_url": event.get("url") or incident.get("run_url"),
-                    "artifact_run_url": (artifact.get("workflow_run") or {}).get("html_url"),
+                    "artifact_run_url": artifact_run_url,
                     "artifact_name": artifact.get("name"),
                     "artifact_created_at": created_at,
                     "source_mode": "cached_artifact",
@@ -498,7 +535,7 @@ def extract_typed_findings(
         else "unknown"
     )
     if bundle_count == 0:
-        coverage_status = "no_typed_findings"
+        coverage_status = "unsupported_schema" if unsupported_bundle_count else "no_typed_findings"
     return findings, {
         "coverage_status": coverage_status,
         "bundle_count": bundle_count,
@@ -509,7 +546,7 @@ def extract_typed_findings(
         "freshness_status": freshness_status,
         "stale_after_hours": stale_after_hours,
         "artifact_name": artifact.get("name"),
-        "artifact_run_url": (artifact.get("workflow_run") or {}).get("html_url"),
+        "artifact_run_url": artifact_run_url,
         "source_url": f"https://github.com/{repository}/actions",
     }
 
