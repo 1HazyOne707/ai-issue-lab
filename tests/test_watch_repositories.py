@@ -10,8 +10,10 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from scripts import watch_repositories
+from scripts.github_api import ScanBudget, ScanBudgetExceeded, use_budget
 
 
 class RepositoryWatcherTests(unittest.TestCase):
@@ -115,6 +117,70 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertEqual(calls, [1, 2])
         self.assertEqual(len(runs), 101)
         self.assertEqual(warnings, [])
+
+    def test_collection_page_budget_returns_partial_items_and_next_page(self):
+        page = [{"id": index} for index in range(watch_repositories.PAGE_SIZE)]
+        budget = ScanBudget(max_requests=10, max_pages=1, max_repositories=1, max_elapsed_seconds=30)
+        with use_budget(budget), patch.object(watch_repositories, "request_json", return_value=page):
+            with self.assertRaises(ScanBudgetExceeded) as raised:
+                watch_repositories.collection("/repos/acme/project/issues", "token")
+        self.assertEqual(len(raised.exception.partial_items), watch_repositories.PAGE_SIZE)
+        self.assertEqual(raised.exception.next_page, 2)
+        self.assertEqual(budget.exhausted_reason, "pages")
+
+    def test_workflow_run_page_limit_returns_warning_and_marks_budget(self):
+        now = watch_repositories.utc_now()
+        page = [
+            {"id": index, "updated_at": now.isoformat()}
+            for index in range(watch_repositories.PAGE_SIZE)
+        ]
+        budget = ScanBudget(max_requests=10, max_pages=1, max_repositories=1, max_elapsed_seconds=30)
+        with use_budget(budget), patch.object(
+            watch_repositories, "request_json",
+            return_value={"total_count": 200, "workflow_runs": page},
+        ):
+            runs, warnings = watch_repositories.fetch_workflow_runs(
+                "acme/project", "token", now - timedelta(hours=1),
+            )
+        self.assertEqual(len(runs), watch_repositories.PAGE_SIZE)
+        self.assertTrue(any("safety limit" in warning for warning in warnings))
+        self.assertEqual(budget.exhausted_reason, "pages")
+
+    def test_workflow_run_page_warning_prevents_checkpoint_advance(self):
+        previous = "2026-12-07T08:00:00+00:00"
+        repo_state = {"last_successful_scan": previous, "seen": {}}
+        with patch.object(watch_repositories, "collection", return_value=[]), patch.object(
+            watch_repositories, "fetch_workflow_runs",
+            return_value=([], ["workflow run pagination reached the page safety limit"]),
+        ):
+            _, errors, warnings, complete = watch_repositories.scan_repository(
+                "acme/project", "token", repo_state, 24,
+            )
+        self.assertFalse(complete)
+        self.assertEqual(errors, [])
+        self.assertTrue(warnings)
+        self.assertEqual(repo_state["last_successful_scan"], previous)
+
+    def test_request_json_retries_github_secondary_rate_limit(self):
+        class FakeResponse:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self):
+                return b'{"login":"acme"}'
+
+        error = HTTPError(
+            "https://api.github.com/user", 403, "Forbidden",
+            {"Retry-After": "0"}, io.BytesIO(b'{"message":"secondary rate limit"}'),
+        )
+        with patch.object(watch_repositories, "urlopen", side_effect=[error, FakeResponse()]) as opener, patch(
+            "scripts.github_api.time.sleep"
+        ) as sleep:
+            result = watch_repositories.request_json("/user", "token")
+        self.assertEqual(result["login"], "acme")
+        self.assertEqual(opener.call_count, 2)
+        sleep.assert_called_once_with(0.0)
 
     def test_extract_failed_log_excerpts_matches_failed_job_and_step(self):
         archive_buffer = io.BytesIO()
