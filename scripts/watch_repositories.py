@@ -1386,6 +1386,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, default=Path("watch-report"))
     parser.add_argument("--lookback-hours", type=int, default=24)
     parser.add_argument("--repositories", help="Comma-separated explicit owner/repository allowlist")
+    parser.add_argument("--max-requests", type=int, default=1200)
+    parser.add_argument("--max-pages", type=int, default=400)
+    parser.add_argument("--max-repositories", type=int, default=50)
+    parser.add_argument("--max-elapsed-seconds", type=float, default=540)
     return parser.parse_args()
 
 
@@ -1399,63 +1403,120 @@ def main() -> int:
         print("Repository watch failed: lookback hours must be between 1 and 168", file=sys.stderr)
         return 1
     try:
-        discovery_errors: list[str] = []
-        if args.repositories:
-            selected = [item for item in args.repositories.split(",") if item.strip()]
-            repositories, discovery_scope, discovery_errors = select_repositories(args.owner, token, selected)
-        else:
-            repositories, discovery_scope = discover_repositories(args.owner, token)
-        if args.state_file.exists():
-            state = json.loads(args.state_file.read_text(encoding="utf-8"))
-        else:
-            state = {"schema_version": "1.0", "repositories": {}}
-        if not isinstance(state, dict) or not isinstance(state.get("repositories", {}), dict):
-            raise ValueError("State file must contain a repositories object")
-        repo_states = state.setdefault("repositories", {})
-        events: list[dict[str, Any]] = []
-        errors: list[dict[str, str]] = []
-        warnings: list[dict[str, str]] = []
-        for repo in repositories:
-            full_name = repo.get("full_name")
-            if not isinstance(full_name, str):
-                continue
-            repo_state = repo_states.setdefault(full_name, {})
-            new_events, repo_errors, repo_warnings, _ = scan_repository(full_name, token, repo_state, args.lookback_hours)
-            events.extend(new_events)
-            errors.extend({"repository": full_name, "message": error} for error in repo_errors)
-            warnings.extend({"repository": full_name, "message": warning} for warning in repo_warnings)
-        events.sort(key=lambda event: event.get("occurred_at") or "")
-        generated_at = utc_now()
-        watcher_run_id = os.environ.get("GITHUB_RUN_ID", "")
-        record_incident_artifact_index(state, events, watcher_run_id, generated_at)
-        state["schema_version"] = "1.1"
-        state["last_scan_at"] = generated_at.isoformat()
-        args.state_file.parent.mkdir(parents=True, exist_ok=True)
-        args.state_file.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        report = {
-            "schema_version": "1.1", "owner": args.owner,
-            "generated_at": generated_at.isoformat(),
-            "watcher_run_id": watcher_run_id or None,
-            "artifact_retention_days": 30,
-            "repository_count": len(repositories),
-            "discovery_scope": discovery_scope,
-            "repositories": sorted(repo["full_name"] for repo in repositories if isinstance(repo.get("full_name"), str)),
-            "discovery_errors": discovery_errors,
-            "events": events, "errors": errors, "warnings": warnings,
-            "alert_deliveries": [],
-        }
-        write_report(report, args.output_dir)
-    except (GitHubAPIError, OSError, ValueError, json.JSONDecodeError) as exc:
+        budget = ScanBudget(
+            max_requests=args.max_requests,
+            max_pages=args.max_pages,
+            max_repositories=args.max_repositories,
+            max_elapsed_seconds=args.max_elapsed_seconds,
+        )
+    except ValueError as exc:
         print(f"Repository watch failed: {exc}", file=sys.stderr)
         return 1
-    print(f"Discovered {len(repositories)} repositories; collected {len(events)} new events")
-    print(f"Repository selection errors: {len(discovery_errors)}")
+
+    try:
+        with use_budget(budget):
+            discovery_errors: list[str] = []
+            discovery_status = "complete"
+            if args.repositories:
+                selected = [item for item in args.repositories.split(",") if item.strip()]
+                repositories, discovery_scope, discovery_errors = select_repositories(
+                    args.owner, token, selected,
+                )
+                if budget.exhausted:
+                    discovery_status = "partial"
+            else:
+                try:
+                    repositories, discovery_scope = discover_repositories(args.owner, token)
+                except ScanBudgetExceeded as exc:
+                    repositories = exc.partial_items or []
+                    discovery_scope = "public_owner_partial"
+                    discovery_errors.append(str(exc))
+                    discovery_status = "partial"
+
+            if args.state_file.exists():
+                state = json.loads(args.state_file.read_text(encoding="utf-8"))
+            else:
+                state = {"schema_version": "1.0", "repositories": {}}
+            if not isinstance(state, dict) or not isinstance(state.get("repositories", {}), dict):
+                raise ValueError("State file must contain a repositories object")
+            repo_states = state.setdefault("repositories", {})
+            events: list[dict[str, Any]] = []
+            errors: list[dict[str, str]] = []
+            warnings: list[dict[str, str]] = []
+            deferred_repositories: list[str] = []
+            scanned_repositories: list[str] = []
+            for index, repo in enumerate(repositories):
+                full_name = repo.get("full_name")
+                if not isinstance(full_name, str):
+                    continue
+                if budget.exhausted:
+                    deferred_repositories.extend(
+                        item.get("full_name") for item in repositories[index:]
+                        if isinstance(item.get("full_name"), str)
+                    )
+                    break
+                try:
+                    budget.consume_repository()
+                except ScanBudgetExceeded:
+                    deferred_repositories.extend(
+                        item.get("full_name") for item in repositories[index:]
+                        if isinstance(item.get("full_name"), str)
+                    )
+                    break
+                scanned_repositories.append(full_name)
+                repo_state = repo_states.setdefault(full_name, {})
+                new_events, repo_errors, repo_warnings, _ = scan_repository(
+                    full_name, token, repo_state, args.lookback_hours,
+                )
+                events.extend(new_events)
+                errors.extend({"repository": full_name, "message": error} for error in repo_errors)
+                warnings.extend({"repository": full_name, "message": warning} for warning in repo_warnings)
+
+            events.sort(key=lambda event: event.get("occurred_at") or "")
+            generated_at = utc_now()
+            watcher_run_id = os.environ.get("GITHUB_RUN_ID", "")
+            record_incident_artifact_index(state, events, watcher_run_id, generated_at)
+            state["schema_version"] = "1.1"
+            state["last_scan_at"] = generated_at.isoformat()
+            args.state_file.parent.mkdir(parents=True, exist_ok=True)
+            args.state_file.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            report = {
+                "schema_version": "1.2", "owner": args.owner,
+                "generated_at": generated_at.isoformat(),
+                "watcher_run_id": watcher_run_id or None,
+                "artifact_retention_days": 30,
+                "repository_count": len(repositories),
+                "scanned_repository_count": len(scanned_repositories),
+                "scanned_repositories": scanned_repositories,
+                "deferred_repositories": deferred_repositories,
+                "discovery_status": discovery_status,
+                "discovery_scope": discovery_scope,
+                "repositories": sorted(
+                    repo["full_name"] for repo in repositories
+                    if isinstance(repo.get("full_name"), str)
+                ),
+                "discovery_errors": discovery_errors,
+                "events": events, "errors": errors, "warnings": warnings,
+                "budget": budget.snapshot(),
+                "scan_status": (
+                    "partial" if discovery_status != "complete" or deferred_repositories or errors or warnings
+                    else "complete"
+                ),
+                "alert_deliveries": [],
+            }
+            write_report(report, args.output_dir)
+    except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred, OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"Repository watch failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"Discovered {len(repositories)} repositories; scanned {len(scanned_repositories)}; collected {len(events)} new events")
+    print(f"Deferred repositories: {len(deferred_repositories)}")
     print(f"Incomplete repository scans: {len(errors)}")
     print(f"Collection warnings: {len(warnings)}")
+    print(f"Scan status: {report['scan_status']}")
+    print(f"Budget: {json.dumps(report['budget']['used'], sort_keys=True)}")
     print(f"JSON report: {args.output_dir / 'watch-report.json'}")
     print(f"Markdown report: {args.output_dir / 'watch-report.md'}")
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())
