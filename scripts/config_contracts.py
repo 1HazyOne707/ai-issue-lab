@@ -488,7 +488,7 @@ def analyze_contracts(
     revision: str,
     max_config_bytes: int = MAX_CONFIG_BYTES,
 ) -> dict[str, Any]:
-    if index_data.get("schema_version") not in {"1.0", "1.1"}:
+    if index_data.get("schema_version") not in {"1.0", "1.1", "1.2"}:
         raise ValueError("unsupported repository-index schema_version")
     if not repository_id.strip() or not revision.strip():
         raise ValueError("repository_id and revision are required")
