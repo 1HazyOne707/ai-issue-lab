@@ -235,9 +235,14 @@ def coverage_record(
     stale_after_hours: float = 24,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    source_age = age_hours(source_timestamp or collected_at, now)
+    source_age = (
+        age_hours(source_timestamp, now)
+        if source_mode == "cached_artifact"
+        else age_hours(source_timestamp or collected_at, now)
+    )
     freshness_status = (
         "live" if source_mode == "live"
+        else "unknown" if source_mode == "cached_artifact" and source_age is None
         else "stale" if source_age is not None and source_age > stale_after_hours
         else "cached_fresh" if source_mode == "cached_artifact" and source_age is not None
         else "unknown"
