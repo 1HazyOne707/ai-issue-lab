@@ -164,7 +164,7 @@ class EngineeringDashboardTests(unittest.TestCase):
             "evaluations": [{
                 "finding_id": "finding_abc",
                 "status": "qualified",
-                "causality_established": False,
+                "causality_established": "false",
             }],
         }
         report = {
