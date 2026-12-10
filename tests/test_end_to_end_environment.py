@@ -9,7 +9,9 @@ from unittest.mock import patch
 
 from fixtures.github_api_server import FIXTURE_TOKEN, FixtureGitHubAPI
 from scripts import analyze_issue, engineering_dashboard, watch_repositories
-from scripts.github_api import GitHubAPIError, ScanBudget
+from scripts.github_api import ScanBudget
+from scripts.analyze_issue import GitHubAPIError as AnalyzerGitHubAPIError
+from scripts.watch_repositories import GitHubAPIError as WatcherGitHubAPIError
 
 
 FIXED_NOW = datetime(2026, 12, 10, tzinfo=timezone.utc)
@@ -141,7 +143,7 @@ class EndToEndEnvironmentTests(unittest.TestCase):
         partial_issue = analyze_issue.fetch_issue(
             "fixture-owner", "partial", 7, FIXTURE_TOKEN,
         )
-        with self.assertRaises(GitHubAPIError) as caught:
+        with self.assertRaises(AnalyzerGitHubAPIError) as caught:
             analyze_issue.fetch_comments(
                 "fixture-owner", "partial", 7, FIXTURE_TOKEN,
             )
@@ -244,7 +246,7 @@ class EndToEndEnvironmentTests(unittest.TestCase):
             "fixture-owner/success",
         )
 
-        with self.assertRaises(GitHubAPIError):
+        with self.assertRaises(WatcherGitHubAPIError):
             watch_repositories.create_issue_comment(
                 "fixture-owner/failure", 7, FIXTURE_TOKEN, "unauthorized fixture comment",
             )
