@@ -244,7 +244,12 @@ class EngineeringDashboardTests(unittest.TestCase):
     def test_agent_findings_category_reads_latest_watcher_artifact_as_cached_data(self):
         bundle = {
             "schema_version": "1.0",
-            "evidence": [],
+            "evidence": [{
+                "evidence_id": "ev_1",
+                "kind": "failed_workflow_log_source_location",
+                "source": {"workflow_run_url": "https://github.com/acme/one/actions/runs/10"},
+                "status": "available",
+            }],
             "observations": [{
                 "finding_id": "finding_1",
                 "finding_type": "observation",
