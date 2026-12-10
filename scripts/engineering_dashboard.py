@@ -629,11 +629,11 @@ def collect_repository(
     repository = request_json(f"/repos/{full_name}", token)
     if not isinstance(repository, dict) or repository.get("full_name", "").casefold() != full_name.casefold():
         raise GitHubAPIError("repository metadata did not match the explicit target")
-    if repository.get("private", False):
+    if repository.get("private") is not False:
         return {
             "repository": None,
-            "status": "skipped_private",
-            "reason": "private repository content is not published in this public dashboard",
+            "status": "skipped_private_or_visibility_unknown",
+            "reason": "only repositories confirmed public are included in this public dashboard",
             "categories": {},
         }
     categories: dict[str, Any] = {}
@@ -794,9 +794,9 @@ def render_markdown(dashboard: dict[str, Any]) -> str:
                 if category_name == "agent_findings":
                     confidence = item.get("confidence") or {}
                     lines.append(
-                        f"- {item.get('category')}: {item.get('claim')} "
-                        f"(confidence {confidence.get('level', 'unknown')}; "
-                        f"validation {item.get('validation_status')}; source {item.get('source_url') or 'unavailable'})"
+                        f"- {markdown_escape(item.get('category'))}: {markdown_escape(item.get('claim'))} "
+                        f"(confidence {markdown_escape(confidence.get('level', 'unknown'))}; "
+                        f"validation {markdown_escape(item.get('validation_status'))}; source {item.get('source_url') or 'unavailable'})"
                     )
                 else:
                     item_url = safe_github_url(item.get("url")) or safe_github_url(category.get("source_url"))
