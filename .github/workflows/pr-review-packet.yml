@@ -29,6 +29,8 @@ on:
       - 'scripts/data_flow.py'
       - 'scripts/config_contracts.py'
       - 'scripts/change_impact.py'
+      - 'scripts/language_adapters.py'
+      - 'tests/test_language_adapters.py'
       - 'tests/test_change_impact.py'
       - 'tests/test_config_contracts.py'
       - 'tests/test_data_flow.py'
