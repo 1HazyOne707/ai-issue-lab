@@ -431,9 +431,19 @@ class _FunctionFlow:
         for position, argument in enumerate(parameters):
             parameter = self._node("parameter", argument, argument.arg, argument.arg)
             self.env[argument.arg] = {parameter}
+            if argument is args.vararg:
+                parameter_kind = "var_positional"
+            elif argument is args.kwarg:
+                parameter_kind = "var_keyword"
+            elif argument in args.posonlyargs:
+                parameter_kind = "positional_only"
+            elif argument in args.kwonlyargs:
+                parameter_kind = "keyword_only"
+            else:
+                parameter_kind = "positional_or_keyword"
             self.parameter_nodes.append({
                 "name": argument.arg, "position": position, "node": parameter,
-                "kind": "variadic" if argument in (args.vararg, args.kwarg) else "positional_or_keyword",
+                "kind": parameter_kind,
             })
         self._block(function_node.body)
         if not self.return_nodes:
@@ -550,6 +560,7 @@ def build_data_flow(
 
     # Link call arguments and return values only to indexed static candidates.
     for caller in function_results:
+        caller_nodes = {node["id"]: node for node in caller["nodes"]}
         for call in caller["calls"]:
             candidate_ids = call["candidate_symbol_ids"]
             if call["resolution"] not in ("resolved", "ambiguous") or not candidate_ids:
@@ -557,35 +568,64 @@ def build_data_flow(
                     caller["edges"].append({
                         "source": argument, "target": call["result_node"],
                         "kind": "unknown_call_flow", "certainty": "unknown",
-                        "source_location": caller["nodes"][0]["source_location"],
-                        "target_source_location": call["source_location"],
+                        "source_location": caller_nodes[argument]["source_location"],
+                        "target_source_location": caller_nodes[call["result_node"]]["source_location"],
                     })
                 continue
             for candidate_id in candidate_ids:
                 callee = summaries.get(candidate_id)
                 if callee is None:
+                    for argument in call["argument_nodes"]:
+                        caller["edges"].append({
+                            "source": argument, "target": call["result_node"],
+                            "kind": "unknown_candidate_flow", "certainty": "unknown",
+                            "source_location": caller_nodes[argument]["source_location"],
+                            "target_source_location": caller_nodes[call["result_node"]]["source_location"],
+                        })
                     continue
+                callee_result = function_results[callee["function_index"]]
+                callee_nodes = {node["id"]: node for node in callee_result["nodes"]}
                 params = callee["parameters"]
+                positional_params = [
+                    item for item in params
+                    if item["kind"] in ("positional_only", "positional_or_keyword")
+                ]
+                var_positional = next((item for item in params if item["kind"] == "var_positional"), None)
                 for position, argument in enumerate(call["argument_nodes"]):
                     if call["has_star_arguments"]:
-                        break
-                    keyword = call["keyword_names"][position - len(call["argument_nodes"]) + len(call["keyword_names"])] if False else None
-                    parameter = params[position] if position < len(params) else None
+                        caller["edges"].append({
+                            "source": argument, "target": call["result_node"],
+                            "kind": "star_argument_unknown_flow", "certainty": "unknown",
+                            "source_location": caller_nodes[argument]["source_location"],
+                            "target_source_location": caller_nodes[call["result_node"]]["source_location"],
+                        })
+                        continue
+                    argument_name = call["argument_names"][position]
+                    if argument_name:
+                        parameter = next((item for item in params if item["name"] == argument_name), None)
+                    else:
+                        parameter = positional_params[position] if position < len(positional_params) else var_positional
                     if parameter:
                         caller["edges"].append({
                             "source": argument, "target": parameter["node"],
                             "kind": "argument_to_parameter", "certainty": "candidate",
-                            "source_location": call["source_location"],
-                            "target_source_location": function_results[callee["function_index"]]["nodes"][0]["source_location"],
+                            "source_location": caller_nodes[argument]["source_location"],
+                            "target_source_location": callee_nodes[parameter["node"]]["source_location"],
+                        })
+                    else:
+                        caller["edges"].append({
+                            "source": argument, "target": call["result_node"],
+                            "kind": "unmatched_argument_flow", "certainty": "unknown",
+                            "source_location": caller_nodes[argument]["source_location"],
+                            "target_source_location": caller_nodes[call["result_node"]]["source_location"],
                         })
                 for returned in callee["return_nodes"]:
-                    callee_result = function_results[callee["function_index"]]
-                    return_node = next((node for node in callee_result["nodes"] if node["id"] == returned), None)
+                    return_node = callee_nodes.get(returned)
                     caller["edges"].append({
                         "source": returned, "target": call["result_node"],
                         "kind": "return_to_call_result", "certainty": "candidate",
                         "source_location": return_node["source_location"] if return_node else call["source_location"],
-                        "target_source_location": call["source_location"],
+                        "target_source_location": caller_nodes[call["result_node"]]["source_location"],
                     })
 
     all_nodes = [node for function in function_results for node in function["nodes"]]
