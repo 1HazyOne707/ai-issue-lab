@@ -10,6 +10,7 @@ from scripts.ci_failure_evidence import (
     collect_failure_packet,
     extract_log_archive,
     redact_text,
+    redact_value,
     relevant_excerpt,
 )
 
@@ -111,6 +112,17 @@ class CIFailureEvidenceTests(unittest.TestCase):
         )
         self.assertNotIn("secret-value", value)
         self.assertNotIn("abc.def.ghi", value)
+
+    def test_configured_secrets_are_redacted_from_metadata_and_short_values(self):
+        packet = {
+            "workflow_name": "build-hunter2",
+            "job": {"name": "abc task", "actor": "contributor"},
+        }
+        result = redact_value(packet, ["hunter2", "abc"])
+        rendered = json.dumps(result)
+        self.assertNotIn("hunter2", rendered)
+        self.assertNotIn("abc", result["job"]["name"])
+        self.assertIn("***REDACTED_CONFIGURED_SECRET***", rendered)
 
     def test_failed_run_collects_job_and_step_identity_without_diagnosing_cause(self):
         archive = make_zip({"10_tests.txt": "##[error] password=hunter2\nAssertionError: mismatch\n"})
