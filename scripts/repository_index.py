@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = "1.1"
+SCHEMA_VERSION = "1.2"
 IGNORED_DIRECTORIES = {
     ".git", ".hg", ".svn", ".venv", "venv", "env", "__pycache__",
     ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".nox",
@@ -77,6 +77,19 @@ class _FileVisitor(ast.NodeVisitor):
         line = int(getattr(node, "lineno", 1))
         end_line = int(getattr(node, "end_lineno", line) or line)
         qualified = ".".join([scope[1] for scope in self.scopes] + [name])
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            signature = f"{name}({ast.unparse(node.args)})"
+            if node.returns is not None:
+                signature += f" -> {ast.unparse(node.returns)}"
+        elif isinstance(node, ast.ClassDef):
+            bases = ", ".join(ast.unparse(base) for base in node.bases)
+            signature = f"class {name}({bases})" if bases else f"class {name}"
+        else:
+            signature = name
+        definition_fingerprint = hashlib.sha256(
+            ast.dump(node, include_attributes=False).encode("utf-8")
+        ).hexdigest()
+        signature_fingerprint = hashlib.sha256(signature.encode("utf-8")).hexdigest()
         record = {
             "id": _stable_id(self.path, qualified, kind, line),
             "module": self.module,
@@ -84,8 +97,12 @@ class _FileVisitor(ast.NodeVisitor):
             "kind": kind,
             "name": name,
             "qualified_name": qualified,
+            "parent_qualified_name": ".".join(scope[1] for scope in self.scopes),
             "line": line,
             "end_line": end_line,
+            "signature": signature,
+            "signature_fingerprint": signature_fingerprint,
+            "definition_fingerprint": definition_fingerprint,
         }
         self.symbols.append(record)
         self.scopes.append((kind, name, line, end_line))
