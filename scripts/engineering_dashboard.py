@@ -521,6 +521,11 @@ def extract_typed_findings(
             for item in bundle.get("evaluations", [])
             if isinstance(item, dict) and isinstance(item.get("finding_id"), str)
         }
+        evidence_by_id = {
+            item.get("evidence_id"): item
+            for item in bundle.get("evidence", [])
+            if isinstance(item, dict) and isinstance(item.get("evidence_id"), str)
+        }
         allowed_types = {
             "observations": {"observation", "verified_outcome"},
             "interpretations": {"derived_result", "hypothesis"},
@@ -546,6 +551,22 @@ def extract_typed_findings(
                 if not isinstance(limitations, list) or any(not isinstance(item, str) for item in limitations):
                     continue
                 evaluation = evaluations.get(finding["finding_id"], {})
+                evidence_links = []
+                for evidence_id in refs:
+                    evidence_record = evidence_by_id.get(evidence_id, {})
+                    evidence_source = evidence_record.get("source") if isinstance(evidence_record.get("source"), dict) else {}
+                    evidence_url = safe_github_url(
+                        evidence_source.get("workflow_run_url") or evidence_source.get("url")
+                    )
+                    if evidence_url:
+                        evidence_links.append({
+                            "evidence_id": evidence_id,
+                            "url": evidence_url,
+                            "path": evidence_source.get("path"),
+                            "line": evidence_source.get("line"),
+                            "kind": evidence_record.get("kind"),
+                            "status": evidence_record.get("status"),
+                        })
                 findings.append({
                     "repository": repository,
                     "category": category,
@@ -554,6 +575,7 @@ def extract_typed_findings(
                     "claim": finding.get("claim"),
                     "confidence": confidence,
                     "evidence_refs": refs,
+                    "evidence_links": evidence_links,
                     "limitations": limitations,
                     "validation_status": evaluation.get("status", "not_evaluated"),
                     "causality_established": bool(evaluation.get("causality_established", False)),
