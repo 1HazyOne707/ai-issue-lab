@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "repositories": {
     "1HazyOne707/tracer-tree": {
       "seen": {
@@ -72,9 +72,14 @@
         "1HazyOne707/ai-issue-lab:workflow_failure:28258213029:2026-12-08T11:43:46Z": "2026-12-08T19:31:24.583058+00:00",
         "1HazyOne707/ai-issue-lab:pull_request:6881484657:2026-12-08T21:27:50Z": "2026-12-09T04:19:10.874310+00:00",
         "1HazyOne707/ai-issue-lab:pull_request:6875488680:2026-12-08T21:06:58Z": "2026-12-09T04:19:11.913318+00:00",
-        "1HazyOne707/ai-issue-lab:pull_request:6874203259:2026-12-08T21:06:56Z": "2026-12-09T04:19:12.680101+00:00"
+        "1HazyOne707/ai-issue-lab:pull_request:6874203259:2026-12-08T21:06:56Z": "2026-12-09T04:19:12.680101+00:00",
+        "1HazyOne707/ai-issue-lab:pull_request:6909003649:2026-12-10T00:45:18Z": "2026-12-10T00:45:42.632390+00:00",
+        "1HazyOne707/ai-issue-lab:pull_request:6908465107:2026-12-09T23:53:13Z": "2026-12-10T00:45:43.463367+00:00",
+        "1HazyOne707/ai-issue-lab:pull_request:6908342735:2026-12-09T23:42:12Z": "2026-12-10T00:45:44.342283+00:00",
+        "1HazyOne707/ai-issue-lab:pull_request:6881484657:2026-12-09T20:20:58Z": "2026-12-10T00:45:45.207065+00:00",
+        "1HazyOne707/ai-issue-lab:workflow_failure:48436111683:2026-12-10T00:02:55Z": "2026-12-10T00:45:51.070465+00:00"
       },
-      "last_successful_scan": "2026-12-09T18:10:12.553390+00:00"
+      "last_successful_scan": "2026-12-10T00:45:42.092786+00:00"
     },
     "1HazyOne707/ios-spacy-wheels": {
       "seen": {
@@ -247,5 +252,14 @@
       "last_successful_scan": "2026-12-09T18:10:52.305938+00:00"
     }
   },
-  "last_scan_at": "2026-12-09T18:10:54.739409+00:00"
+  "last_scan_at": "2026-12-10T00:45:51.070874+00:00",
+  "incident_index": {
+    "1HazyOne707/ai-issue-lab#48436111683": {
+      "repository": "1HazyOne707/ai-issue-lab",
+      "run_id": "48436111683",
+      "watcher_run_id": "48442561896",
+      "artifact_name": "repository-activity-48442561896",
+      "observed_at": "2026-12-10T00:45:51.070874+00:00"
+    }
+  }
 }
