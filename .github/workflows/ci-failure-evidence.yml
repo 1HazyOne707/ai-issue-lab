@@ -1,6 +1,16 @@
 name: CI Failure Evidence
 
 on:
+  push:
+    paths:
+      - 'scripts/ci_failure_evidence.py'
+      - 'tests/test_ci_failure_evidence.py'
+      - '.github/workflows/ci-failure-evidence.yml'
+  pull_request:
+    paths:
+      - 'scripts/ci_failure_evidence.py'
+      - 'tests/test_ci_failure_evidence.py'
+      - '.github/workflows/ci-failure-evidence.yml'
   workflow_dispatch:
     inputs:
       owner:
