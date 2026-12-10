@@ -48,12 +48,14 @@ class _FunctionFlow:
     def __init__(self, symbol: dict[str, Any], source: str, path: str,
                  call_index: dict[tuple[str, int], list[dict[str, Any]]],
                  closure_env: dict[str, set[str]] | None,
+                 closure_nodes: dict[str, dict[str, Any]] | None,
                  max_nodes: int) -> None:
         self.symbol = symbol
         self.source = source
         self.path = path
         self.call_index = call_index
         self.closure_env = closure_env or {}
+        self.closure_nodes = closure_nodes or {}
         self.max_nodes = max_nodes
         self.nodes: list[dict[str, Any]] = []
         self.node_by_id: dict[str, dict[str, Any]] = {}
@@ -111,8 +113,10 @@ class _FunctionFlow:
 
     def _edge(self, source: str, target: str, kind: str,
               certainty: str = "definite") -> None:
-        source_node = self.node_by_id[source]
+        source_node = self.node_by_id.get(source) or self.closure_nodes.get(source)
         target_node = self.node_by_id[target]
+        if source_node is None:
+            raise KeyError(f"data-flow source node is unavailable: {source}")
         self.edges.append({
             "source": source, "target": target, "kind": kind,
             "certainty": certainty,
@@ -551,6 +555,7 @@ def build_data_flow(
     )
     function_results: list[dict[str, Any]] = []
     closure_contexts: dict[str, dict[str, set[str]]] = {}
+    closure_node_contexts: dict[str, dict[str, dict[str, Any]]] = {}
     summaries: dict[str, dict[str, Any]] = {}
     for symbol in symbols[:max_functions]:
         cached = source_cache.get(symbol.get("path", ""))
@@ -571,11 +576,19 @@ def build_data_flow(
         flow = _FunctionFlow(
             symbol, source, symbol["path"], call_index,
             closure_contexts.get(symbol["qualified_name"]),
+            closure_node_contexts.get(symbol["qualified_name"]),
             max_nodes_per_function,
         )
         result = flow.build(candidates[0], control_by_symbol.get(symbol["id"]))
         function_results.append(result)
         closure_contexts.update(flow.nested_closures)
+        parent_nodes = {node["id"]: node for node in result["nodes"]}
+        for nested_name, environment in flow.nested_closures.items():
+            closure_node_contexts[nested_name] = {
+                node_id: parent_nodes[node_id]
+                for definitions in environment.values()
+                for node_id in definitions if node_id in parent_nodes
+            }
         summaries[symbol["id"]] = {
             "parameters": result["parameters"],
             "return_nodes": result["return_nodes"],
@@ -715,9 +728,11 @@ def slice_data_flow(
     for edge in graph.get("edges", []):
         forward[edge["source"]].add(edge["target"])
         backward[edge["target"]].add(edge["source"])
-    pending = deque((item, 0) for item in sorted(set(starts)))
-    seen = set(starts)
-    truncated = False
+    selected_starts = sorted(set(starts))
+    truncated = len(selected_starts) > max_nodes
+    selected_starts = selected_starts[:max_nodes]
+    pending = deque((item, 0) for item in selected_starts)
+    seen = set(selected_starts)
     while pending:
         current, depth = pending.popleft()
         if depth >= max_depth:
@@ -745,7 +760,7 @@ def slice_data_flow(
     return {
         "schema_version": SCHEMA_VERSION,
         "direction": direction,
-        "start_nodes": sorted(set(starts)),
+        "start_nodes": selected_starts,
         "nodes": [nodes[item] for item in sorted(seen)],
         "edges": selected_edges,
         "coverage": {
