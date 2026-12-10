@@ -26,6 +26,16 @@ class RepositoryIndexTests(unittest.TestCase):
         self.assertEqual(len(symbol["definition_fingerprint"]), 64)
         self.assertIn("parent_qualified_name", symbol)
 
+    def test_index_can_embed_exact_repository_revision_identity(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.write(root, "sample.py", "def f(): return 1\n")
+            result = index_repository(root, repository_id="owner/repo", revision="commit-sha")
+            self.assertEqual(result["repository"]["id"], "owner/repo")
+            self.assertEqual(result["repository"]["revision"], "commit-sha")
+            with self.assertRaises(ValueError):
+                index_repository(root, repository_id="owner/repo")
+
     def test_cross_file_relative_import_alias_resolves(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
