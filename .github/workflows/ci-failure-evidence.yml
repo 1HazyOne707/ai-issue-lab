@@ -1,0 +1,70 @@
+name: CI Failure Evidence
+
+on:
+  workflow_dispatch:
+    inputs:
+      owner:
+        description: Repository owner
+        required: true
+        default: 1HazyOne707
+        type: string
+      repo:
+        description: Repository name
+        required: true
+        default: ai-issue-lab
+        type: string
+      run_id:
+        description: Failed workflow run ID
+        required: true
+        type: number
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run repository test suite
+        run: python -m unittest discover -s tests -v
+
+  collect:
+    if: github.event_name == 'workflow_dispatch'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Collect bounded and redacted failure evidence
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CI_REDACT_SECRETS: ${{ secrets.CI_REDACT_SECRETS }}
+        run: |
+          python scripts/ci_failure_evidence.py \
+            --owner "${{ inputs.owner }}" \
+            --repo "${{ inputs.repo }}" \
+            --run-id "${{ inputs.run_id }}" \
+            --output-dir ci-failure-evidence
+      - name: Add evidence packet to workflow summary
+        if: always()
+        run: |
+          if [ -f ci-failure-evidence/ci-failure-evidence.md ]; then
+            cat ci-failure-evidence/ci-failure-evidence.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload failure evidence packet
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-failure-evidence-${{ inputs.owner }}-${{ inputs.repo }}-${{ inputs.run_id }}-${{ github.run_id }}
+          path: ci-failure-evidence/
+          if-no-files-found: warn
+          retention-days: 30
