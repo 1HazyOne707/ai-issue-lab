@@ -1280,12 +1280,19 @@ def render_markdown(report: dict[str, Any]) -> str:
                               f"- Log collection: {incident.get('logs_status', 'unknown')}",
                               f"- Log excerpts: {len(incident.get('log_excerpts', []))}",
                               f"- Previous successful run: {(incident.get('previous_successful_run') or {}).get('url') or 'not found'}",
+                              f"- Previous-success search: {(incident.get('previous_successful_run_search') or {}).get('status', 'unknown')}",
+                              f"- Jobs pagination next page: {incident.get('jobs_next_page') or 'none'}",
                               f"- Commit diff status: {incident.get('commit_comparison_status', 'not_attempted')}"])
+                previous_search = incident.get("previous_successful_run_search") or {}
+                if previous_search.get("next_page"):
+                    lines.append(f"- Previous-success search next page: {previous_search['next_page']}")
                 commit_comparison = incident.get("commit_comparison")
                 if isinstance(commit_comparison, dict):
                     lines.extend([f"- Commit comparison: {commit_comparison.get('url') or 'URL unavailable'}",
                                   f"- Commits in revision window: {len(commit_comparison.get('commits', []))} ({commit_comparison.get('commits_status', 'unknown')})",
                                   f"- Changed files: {len(commit_comparison.get('files', []))}"])
+                    if commit_comparison.get("next_page"):
+                        lines.append(f"- Commit comparison next page: {commit_comparison['next_page']}")
                     for commit in commit_comparison.get("commits", []):
                         message = commit.get("message", "").splitlines()
                         summary = message[0] if message else "message unavailable"
