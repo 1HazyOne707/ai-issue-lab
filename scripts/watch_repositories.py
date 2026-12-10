@@ -232,7 +232,7 @@ _SOURCE_LOCATION_PATTERNS = (
 def extract_source_locations(log_excerpts: list[dict[str, Any]], repository: str) -> list[dict[str, Any]]:
     """Extract safe repository-relative file/line references from stack traces."""
     repo_name = repository.rsplit("/", 1)[-1]
-    locations: dict[tuple[str, int], dict[str, Any]] = {}
+    locations: dict[tuple[str, int, str, str, str, str], dict[str, Any]] = {}
     for excerpt in log_excerpts:
         text = excerpt.get("excerpt")
         if not isinstance(text, str):
@@ -260,12 +260,18 @@ def extract_source_locations(log_excerpts: list[dict[str, Any]], repository: str
                     continue
                 if line_number < 1:
                     continue
-                locations.setdefault((raw_path, line_number), {
+                location = {
                     "path": raw_path, "line": line_number,
                     "job": excerpt.get("job"), "step": excerpt.get("step"),
                     "log_entry": excerpt.get("file"),
                     "evidence_status": excerpt.get("status") or "available",
-                })
+                }
+                identity = (
+                    raw_path, line_number, str(location["job"] or ""),
+                    str(location["step"] or ""), str(location["log_entry"] or ""),
+                    str(location["evidence_status"]),
+                )
+                locations.setdefault(identity, location)
                 if len(locations) >= 10:
                     return list(locations.values())
     return list(locations.values())
