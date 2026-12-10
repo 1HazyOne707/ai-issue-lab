@@ -146,6 +146,18 @@ def build_module_graph(
     unresolved_symbols = 0
     ambiguous_count = 0
     unsupported_count = 0
+    reexports: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
+    for imported in index_data["imports"]:
+        package_source = by_path.get(imported.get("path", ""))
+        if (
+            package_source and package_source["kind"] == "package"
+            and imported.get("kind") == "symbol"
+            and imported.get("resolution") == "resolved"
+            and imported.get("target_symbol")
+        ):
+            reexports[(package_source["name"], imported.get("local_name", ""))].append(
+                (imported.get("target_module", ""), imported["target_symbol"])
+            )
 
     for record in sorted(index_data["imports"], key=lambda item: (
         item.get("path", ""), item.get("line", 0), item.get("local_name", "")
@@ -174,6 +186,16 @@ def build_module_graph(
         edge_kind = "import_module" if record.get("kind") == "module" else (
             "import_star" if record.get("kind") == "star" else "import_symbol"
         )
+        reexport_resolved = False
+        reexport_ambiguous = False
+        if record.get("kind") == "symbol" and target_symbol:
+            exported = reexports.get((raw_target, record.get("local_name", "")), [])
+            if len(exported) == 1:
+                target_name, target_symbol = exported[0]
+                edge_kind = "import_reexport"
+                reexport_resolved = True
+            elif len(exported) > 1:
+                reexport_ambiguous = True
 
         # Python's "import a.b" depends on a.b even though the local binding
         # without "as" is named "a". Older index records lack imported_name.
@@ -190,14 +212,18 @@ def build_module_graph(
         classification = "unresolved"
         symbol_resolution = None
 
-        if len(candidates) == 1:
+        if reexport_ambiguous:
+            resolution = "ambiguous"
+            classification = "repository_local_ambiguous"
+        elif len(candidates) == 1:
             target_id = candidates[0]["id"]
             if candidates[0].get("status") in ("parsed", "inferred_from_indexed_paths"):
                 resolution = "resolved"
                 classification = "repository_local"
                 if record.get("kind") == "symbol":
                     symbol_resolution = (
-                        "resolved" if record.get("resolution") == "resolved"
+                        "resolved" if reexport_resolved
+                        or record.get("resolution") == "resolved"
                         or target_name != raw_target else "unresolved"
                     )
                     if symbol_resolution == "unresolved":
