@@ -152,6 +152,27 @@ class CIFailureEvidenceTests(unittest.TestCase):
         self.assertEqual(client.downloaded, [])
         self.assertEqual(packet["completeness"]["status"], "complete")
 
+    def test_neutral_or_skipped_steps_are_not_classified_as_failures(self):
+        client = FakeClient(jobs=[{
+            "id": 12, "name": "neutral", "status": "completed", "conclusion": "neutral",
+            "steps": [
+                {"number": 1, "name": "Skipped", "status": "completed", "conclusion": "skipped"},
+                {"number": 2, "name": "Neutral", "status": "completed", "conclusion": "neutral"},
+            ],
+        }])
+        packet = collect_failure_packet(client, "owner", "repo", 123)
+        self.assertEqual(packet["observations"]["failed_job_count"], 0)
+        self.assertEqual(client.downloaded, [])
+
+    def test_startup_failure_is_preserved_as_failed_job(self):
+        client = FakeClient(jobs=[{
+            "id": 13, "name": "startup", "status": "completed", "conclusion": "startup_failure",
+            "steps": [],
+        }])
+        packet = collect_failure_packet(client, "owner", "repo", 123)
+        self.assertEqual(packet["observations"]["failed_job_count"], 1)
+        self.assertEqual(packet["observations"]["failed_jobs"][0]["conclusion"], "startup_failure")
+
     def test_job_count_limit_marks_collection_partial(self):
         client = FakeClient(archive=b"", jobs=[failed_job(10), failed_job(11)])
         packet = collect_failure_packet(client, "owner", "repo", 123, max_jobs=1)
