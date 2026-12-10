@@ -514,6 +514,23 @@ class RepositoryWatcherTests(unittest.TestCase):
         )
         self.assertEqual(incident["regression_file_candidates"]["ranked_candidates"], [])
 
+    def test_failed_prior_success_lookup_is_not_reported_as_no_history(self):
+        run = {
+            "id": 42, "workflow_id": 5, "head_sha": "failed-sha",
+            "created_at": "2026-12-07T10:00:00Z",
+        }
+        with patch.object(watch_repositories, "fetch_workflow_jobs", return_value=[]), patch.object(
+            watch_repositories, "fetch_previous_successful_run",
+            side_effect=ScanBudgetExceeded("page budget exhausted", resource="pages"),
+        ):
+            incident = watch_repositories.build_ci_incident("acme/project", "token", run)
+        self.assertEqual(incident["comparison_status"], "failed")
+        self.assertEqual(incident["regression_attribution_status"], "unavailable_commit_comparison")
+        self.assertNotEqual(
+            incident["regression_attribution_status"],
+            "insufficient_history_no_prior_successful_run",
+        )
+
     def test_previous_successful_run_matches_same_workflow_and_branch_before_failure(self):
         failed = {"id": 9, "workflow_id": 4, "head_branch": "main", "created_at": "2026-12-07T12:00:00Z"}
         payload = {"workflow_runs": [
