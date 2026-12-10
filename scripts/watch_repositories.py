@@ -793,7 +793,9 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
                     "retrieved" if incident["source_contexts"] else "no_source_references_found"
                 )
             except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred) as exc:
-                incident["source_context_status"] = "failed"
+                incident["source_context_status"] = (
+                    "deferred_budget" if isinstance(exc, ScanBudgetExceeded) else "failed"
+                )
                 incident["evidence_errors"].append(f"source context at failed commit: {exc}")
         else:
             incident["source_context_status"] = "no_log_excerpts_or_failed_sha"
