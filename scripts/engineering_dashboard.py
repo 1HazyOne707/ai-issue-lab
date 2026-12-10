@@ -433,6 +433,8 @@ def find_latest_watcher_artifact(full_name: str, token: str) -> dict[str, Any] |
 
 def read_watcher_report(archive_bytes: bytes) -> dict[str, Any]:
     """Read a bounded watcher JSON report from an artifact ZIP without extracting files."""
+    if len(archive_bytes) > MAX_ARTIFACT_ARCHIVE_BYTES:
+        raise ValueError("artifact ZIP exceeds the compressed size limit")
     try:
         with zipfile.ZipFile(BytesIO(archive_bytes)) as archive:
             infos = archive.infolist()
@@ -454,7 +456,18 @@ def read_watcher_report(archive_bytes: bytes) -> dict[str, Any]:
                 raise ValueError("artifact ZIP does not contain watch-report.json")
             if report_info.file_size > MAX_WATCH_REPORT_BYTES:
                 raise ValueError("watch-report.json exceeds the JSON size limit")
-            payload = json.loads(archive.read(report_info).decode("utf-8"))
+            report_chunks: list[bytes] = []
+            report_size = 0
+            with archive.open(report_info, "r") as report_stream:
+                while True:
+                    chunk = report_stream.read(64 * 1024)
+                    if not chunk:
+                        break
+                    report_size += len(chunk)
+                    if report_size > MAX_WATCH_REPORT_BYTES:
+                        raise ValueError("watch-report.json exceeds the decompressed JSON size limit")
+                    report_chunks.append(chunk)
+            payload = json.loads(b"".join(report_chunks).decode("utf-8"))
     except (zipfile.BadZipFile, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"watcher artifact could not be parsed: {exc}") from exc
     if not isinstance(payload, dict) or not isinstance(payload.get("events"), list):
