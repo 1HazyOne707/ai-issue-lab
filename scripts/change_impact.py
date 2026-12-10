@@ -183,7 +183,7 @@ def _compare_symbols(before: list[dict[str, Any]], after: list[dict[str, Any]]) 
 def _import_changes(before: list[dict[str, Any]], after: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     def key(item: dict[str, Any]) -> tuple[Any, ...]:
         return (
-            item.get("path"), item.get("line"), item.get("kind"),
+            item.get("path"), item.get("kind"),
             item.get("local_name"), item.get("target_module"),
             item.get("target_symbol"), item.get("imported_name"),
         )
@@ -294,7 +294,7 @@ def build_change_impact(
     for adjacency in (before_adjacency, after_adjacency):
         for source, targets in adjacency.items():
             combined_adjacency[source].update(targets)
-    direct_modules, transitive_modules = _dependents(changed_modules, combined_adjacency)
+    direct_modules, _initial_transitive = _dependents(changed_modules, combined_adjacency)
 
     changed_symbol_ids = changed_before | changed_after
     direct_callers = []
@@ -320,6 +320,20 @@ def build_change_impact(
     direct_callers.sort(key=lambda item: (item["module"] or "", item["path"] or "", item["line"] or 0, item["expression"] or "", item["side"]))
     direct_call_modules = {item["module"] for item in direct_callers if item.get("module")}
     direct_modules = sorted(set(direct_modules) | direct_call_modules)
+    reverse_dependencies: dict[str, set[str]] = defaultdict(set)
+    for source, targets in combined_adjacency.items():
+        for target in targets:
+            reverse_dependencies[target].add(source)
+    transitive_modules: set[str] = set()
+    pending_modules = deque(direct_modules)
+    seen_modules = set(changed_modules) | set(direct_modules)
+    while pending_modules:
+        current = pending_modules.popleft()
+        for dependent in sorted(reverse_dependencies.get(current, set())):
+            if dependent not in seen_modules:
+                seen_modules.add(dependent)
+                transitive_modules.add(dependent)
+                pending_modules.append(dependent)
 
     tests = []
     if test_relationships is not None:
