@@ -99,6 +99,31 @@ class ModuleGraphTests(unittest.TestCase):
         self.assertEqual(classes["missing_pkg"], "external_or_missing_unknown")
         self.assertEqual(graph["coverage"]["status"], "partial")
 
+    def test_unresolved_imported_symbol_keeps_module_edge_and_partial_status(self):
+        data = index(
+            [module("pkg", "pkg/__init__.py"), module("client", "client.py")],
+            [imp("client.py", "client", "pkg", kind="symbol", symbol="missing",
+                 line=8, resolution="unresolved")],
+        )
+        graph = self.build(data)
+        edge = graph["edges"][0]
+        self.assertEqual(edge["resolution"], "resolved")
+        self.assertEqual(edge["symbol_resolution"], "unresolved")
+        self.assertEqual(graph["coverage"]["unresolved_symbols"], 1)
+        self.assertEqual(graph["coverage"]["status"], "partial")
+
+    def test_syntax_error_module_is_not_reported_as_resolved_dependency(self):
+        data = index(
+            [module("broken", "broken.py", status="syntax_error"),
+             module("client", "client.py")],
+            [imp("client.py", "client", "broken", imported_name="broken")],
+        )
+        graph = self.build(data)
+        edge = graph["edges"][0]
+        self.assertEqual(edge["resolution"], "unresolved")
+        self.assertEqual(edge["classification"], "repository_local_unavailable")
+        self.assertEqual(graph["coverage"]["status"], "partial")
+
     def test_duplicate_module_names_remain_ambiguous(self):
         data = index(
             [module("duplicate", "duplicate.py"), module("duplicate", "other/duplicate.py"),
