@@ -745,7 +745,7 @@ def collect_repository(
         },
         "status": "partial" if any(
             item["coverage"]["status"] in {
-                "partial", "unavailable", "deferred", "not_found", "unsupported_schema", "unknown",
+                "partial", "unavailable", "deferred", "not_found", "unsupported_schema", "invalid_bundle", "unknown",
             } or item["freshness"]["status"] == "stale"
             for item in categories.values()
         ) else "complete",
