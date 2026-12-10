@@ -276,7 +276,23 @@ class FixtureGitHubAPI:
                         }])
                     return
                 if suffix == ["issues", "comments"]:
-                    self._json(200, [])
+                    page = int(query.get("page", ["1"])[0])
+                    if name == "partial" and page == 2:
+                        self._json(500, {"message": "fixture issue-comment page failed"})
+                    elif name == "partial" and page == 1:
+                        self._json(200, [
+                            {
+                                "id": index + 1001,
+                                "body": f"partial fixture watcher comment {index + 1}",
+                                "created_at": "2026-12-08T00:00:00Z",
+                                "updated_at": "2026-12-08T00:00:00Z",
+                                "html_url": f"https://github.com/fixture-owner/partial/issues/7#issuecomment-{index + 1001}",
+                                "user": {"login": "fixture-contributor"},
+                            }
+                            for index in range(100)
+                        ])
+                    else:
+                        self._json(200, [])
                     return
                 if suffix == ["pulls"]:
                     self._json(200, [_pull_request(name)])
