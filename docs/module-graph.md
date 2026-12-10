@@ -8,7 +8,10 @@ The module graph is a deterministic, read-only analysis layer over the JSON outp
 Run from the target repository root:
 
 ```bash
-python -m scripts.repository_index . \\\n  --repository-id owner/repository \\\n  --revision <git-commit-sha> \\\n  --output /tmp/python-index.json
+python -m scripts.repository_index . \
+  --repository-id owner/repository \
+  --revision <git-commit-sha> \
+  --output /tmp/python-index.json
 python -m scripts.module_graph /tmp/python-index.json \
   --repository-id owner/repository \
   --revision <git-commit-sha> \
