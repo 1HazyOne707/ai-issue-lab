@@ -17,7 +17,7 @@ class RepositoryIndexTests(unittest.TestCase):
     def test_symbol_records_include_revision_comparison_fingerprints(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            self.write(root, "sample.py", "def convert(value: int) -> str:\\n    return str(value)\\n")
+            self.write(root, "sample.py", "def convert(value: int) -> str:\n    return str(value)\n")
             result = index_repository(root)
         symbol = next(item for item in result["symbols"] if item["name"] == "convert")
         self.assertEqual(result["schema_version"], "1.2")
