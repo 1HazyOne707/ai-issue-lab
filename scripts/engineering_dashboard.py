@@ -63,6 +63,19 @@ def age_hours(value: Any, now: datetime | None = None) -> float | None:
     return max(0.0, ((now or utc_now()) - parsed).total_seconds() / 3600)
 
 
+def safe_github_url(value: Any) -> str | None:
+    if not isinstance(value, str) or not value.startswith("https://github.com/"):
+        return None
+    return value
+
+
+def markdown_escape(value: Any) -> str:
+    text = str(value if value is not None else "")
+    for char in ("\\", chr(96), "*", "_", "{", "}", "[", "]", "<", ">", "(", ")", "#", "+", "-", ".", "!", "|"):
+        text = text.replace(char, "\\" + char)
+    return text
+
+
 def parse_repositories(value: str) -> list[str]:
     """Parse an explicit owner/repository allowlist; never discover repositories."""
     if not isinstance(value, str) or not value.strip():
@@ -247,7 +260,7 @@ def _minimal_issue(item: dict[str, Any]) -> dict[str, Any]:
         "created_at": item.get("created_at"),
         "updated_at": item.get("updated_at"),
         "comments": item.get("comments"),
-        "url": item.get("html_url"),
+        "url": safe_github_url(item.get("html_url")),
     }
 
 
@@ -462,7 +475,7 @@ def extract_typed_findings(
     freshness_status = "stale" if age is not None and age > stale_after_hours else "cached_fresh" if age is not None else "unknown"
     workflow_run = artifact.get("workflow_run") if isinstance(artifact.get("workflow_run"), dict) else {}
     workflow_run_id = workflow_run.get("id")
-    artifact_run_url = workflow_run.get("html_url") or (
+    artifact_run_url = safe_github_url(workflow_run.get("html_url")) or (
         f"https://github.com/{repository}/actions/runs/{workflow_run_id}"
         if isinstance(workflow_run_id, int) else None
     )
@@ -522,7 +535,7 @@ def extract_typed_findings(
                     "limitations": limitations,
                     "validation_status": evaluation.get("status", "not_evaluated"),
                     "causality_established": bool(evaluation.get("causality_established", False)),
-                    "source_url": event.get("url") or incident.get("run_url"),
+                    "source_url": safe_github_url(event.get("url")) or safe_github_url(incident.get("run_url")),
                     "artifact_run_url": artifact_run_url,
                     "artifact_name": artifact.get("name"),
                     "artifact_created_at": created_at,
@@ -669,7 +682,7 @@ def collect_repository(
     return {
         "repository": {
             "full_name": full_name,
-            "url": repository.get("html_url") or f"https://github.com/{full_name}",
+            "url": safe_github_url(repository.get("html_url")) or f"https://github.com/{full_name}",
             "default_branch": repository.get("default_branch"),
             "description": repository.get("description"),
         },
@@ -786,11 +799,15 @@ def render_markdown(dashboard: dict[str, Any]) -> str:
                         f"validation {item.get('validation_status')}; source {item.get('source_url') or 'unavailable'})"
                     )
                 else:
-                    lines.append(
-                        f"- [#{item.get('number') or item.get('id')}]({item.get('url') or category.get('source_url')}) "
-                        f"{item.get('title') or item.get('name') or 'Untitled'} "
-                        f"({item.get('status') or item.get('state') or 'unknown'})"
-                    )
+                    item_url = safe_github_url(item.get("url")) or safe_github_url(category.get("source_url"))
+                    item_label = markdown_escape(item.get("title") or item.get("name") or "Untitled")
+                    if item_url:
+                        lines.append(
+                            f"- [#{item.get('number') or item.get('id')}]({item_url}) "
+                            f"{item_label} ({markdown_escape(item.get('status') or item.get('state') or 'unknown')})"
+                        )
+                    else:
+                        lines.append(f"- {item_label}")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
@@ -820,7 +837,8 @@ def render_html(dashboard: dict[str, Any]) -> str:
                     link = item.get("url")
                     label = item.get("title") or item.get("name") or item.get("id")
                     meta = item.get("status") or item.get("state") or "unknown"
-                anchor = f'<a href="{esc(link)}" rel="noreferrer">{esc(label)}</a>' if link else esc(label)
+                safe_link = safe_github_url(link)
+                anchor = f'<a href="{esc(safe_link)}" rel="noreferrer">{esc(label)}</a>' if safe_link else esc(label)
                 items.append(f"<li>{anchor}<small>{esc(meta)}</small></li>")
             artifact = category.get("artifact") or {}
             if name == "agent_findings" and artifact.get("artifact_run_url"):
@@ -836,7 +854,7 @@ def render_html(dashboard: dict[str, Any]) -> str:
                 f"<ul>{''.join(items) or '<li>No records in this snapshot.</li>'}</ul></article>"
             )
         sections.append(
-            f"<section><h2><a href='{esc(repository['url'])}'>{esc(repository['full_name'])}</a></h2>"
+            f"<section><h2><a href='{esc(safe_github_url(repository['url']) or '')}'>{esc(repository['full_name'])}</a></h2>"
             f"<p>Overall coverage: {esc(record['status'])}</p><div class='grid'>{''.join(cards)}</div></section>"
         )
     return f"""<!doctype html>
