@@ -316,17 +316,18 @@ def collect_live_category(
             "source_url": f"https://github.com/{full_name}/{'issues' if category == 'issues' else 'pulls'}",
         }
     except (ScanBudgetExceeded, GitHubAPIError) as exc:
-        partial = getattr(exc, "partial_items", None) or []
+        partial_items = getattr(exc, "partial_items", None) or []
+        has_partial_coverage = bool(partial_items) or bool(getattr(exc, "pages_collected", 0))
         if category == "issues":
-            partial = [item for item in partial if "pull_request" not in item]
+            partial = [item for item in partial_items if "pull_request" not in item]
             normalized = [_minimal_issue(item) for item in partial]
         else:
-            normalized = [_minimal_pull(item) for item in partial]
+            normalized = [_minimal_pull(item) for item in partial_items]
         return {
             "items": normalized,
             **coverage_record(
-                status="partial" if normalized else "unavailable",
-                source_mode="live" if normalized else "none",
+                status="partial" if has_partial_coverage else "unavailable",
+                source_mode="live" if has_partial_coverage else "none",
                 collected_at=collected_at,
                 item_count=len(normalized),
                 pages_collected=getattr(exc, "pages_collected", None),
@@ -368,7 +369,8 @@ def collect_ci_snapshot(full_name: str, token: str, stale_after_hours: float) ->
             "items": [],
             "total_count_reported": None,
             **coverage_record(
-                status="unavailable", source_mode="none", collected_at=collected_at,
+                status="partial" if getattr(exc, "next_page", None) else "unavailable",
+                source_mode="none", collected_at=collected_at,
                 item_count=0, next_page=getattr(exc, "next_page", None),
                 error=str(exc), stale_after_hours=stale_after_hours,
             ),
