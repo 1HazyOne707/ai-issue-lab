@@ -24,7 +24,7 @@ DEFAULT_MAX_TOTAL_UNCOMPRESSED_BYTES = 10 * 1024 * 1024
 DEFAULT_MAX_EXCERPT_BYTES = 12 * 1024
 DEFAULT_MAX_REPORT_BYTES = 2 * 1024 * 1024
 DEFAULT_MAX_JOBS = 500
-FAILED_CONCLUSIONS = {"failure", "timed_out", "cancelled", "action_required"}
+FAILED_CONCLUSIONS = {"failure", "timed_out", "cancelled", "action_required", "startup_failure"}
 ERROR_MARKER = re.compile(
     r"(?i)(##\[error\]|\btraceback \(most recent call last\)|"
     r"\bassertionerror\b|\bfailed\b|\berror:|"
@@ -244,9 +244,7 @@ def extract_log_archive(
 def _failed_steps(job: dict[str, Any]) -> list[dict[str, Any]]:
     failed = []
     for step in job.get("steps", []) or []:
-        if step.get("conclusion") in FAILED_CONCLUSIONS or (
-            step.get("status") == "completed" and step.get("conclusion") not in {"success", "skipped", None}
-        ):
+        if step.get("conclusion") in FAILED_CONCLUSIONS:
             failed.append({
                 "number": step.get("number"), "name": step.get("name"),
                 "status": step.get("status"), "conclusion": step.get("conclusion"),
