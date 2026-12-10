@@ -237,7 +237,7 @@ def _parse_workflow(path: str, text: str) -> dict[str, Any]:
             parsed = _field(first) if first else None
             if parsed:
                 key, value = parsed
-                if key in {"id", "name", "uses", "run", "if", "shell", "working-directory"}:
+                if key in {"id", "name", "uses", "run", "if", "shell", "working-directory", "continue-on-error"}:
                     current_step[key.replace("-", "_")] = _scalar(value)
                     if key == "uses":
                         current_step["uses_line"] = i
@@ -258,6 +258,8 @@ def _parse_workflow(path: str, text: str) -> dict[str, Any]:
                             block_lines.append(block_line[block_indent + 2:] if len(block_line) > block_indent + 2 else "")
                             i += 1
                         current_step["run"] = "\n".join(block_lines)
+                elif key in {"with", "env"}:
+                    current_step["opaque_fields"][key] = {"line": i, "status": "opaque"}
                 else:
                     workflow["unsupported"].append({"line": i, "construct": f"unsupported_step_field:{key}"})
             continue
