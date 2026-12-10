@@ -8,7 +8,10 @@ application runtime.
 ## Build the inventory
 
 ```bash
-python -m scripts.repository_index . \\\n  --repository-id owner/repository \\\n  --revision <git-commit-sha> \\\n  --output /tmp/python-index.json
+python -m scripts.repository_index . \
+  --repository-id owner/repository \
+  --revision <git-commit-sha> \
+  --output /tmp/python-index.json
 python -m scripts.config_contracts /tmp/python-index.json . \
   --repository-id owner/repository \
   --revision <git-commit-sha> \
