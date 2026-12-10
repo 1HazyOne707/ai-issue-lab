@@ -32,8 +32,8 @@ class RepositoryIndexTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             self.write(root, 'pkg/__init__.py', '')
-            self.write(root, 'pkg/sub.py', 'VALUE = 1\\n')
-            self.write(root, 'client.py', 'import pkg.sub\\n')
+            self.write(root, 'pkg/sub.py', 'VALUE = 1\n')
+            self.write(root, 'client.py', 'import pkg.sub\n')
             result = index_repository(root)
         record = next(x for x in result['imports'] if x['path'] == 'client.py')
         self.assertEqual(record['target_module'], 'pkg')
