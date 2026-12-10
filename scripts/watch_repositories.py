@@ -1155,6 +1155,13 @@ def scan_repository(
                 "incident": incident,
             },
         )
+        if budget is not None and budget.exhausted:
+            complete = False
+            warnings.append(
+                f"remaining workflow failure details deferred because the global "
+                f"{budget.exhausted_reason or 'elapsed_time'} budget was exhausted"
+            )
+            break
 
     if complete:
         repo_state["last_successful_scan"] = now.isoformat()
