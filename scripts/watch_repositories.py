@@ -17,6 +17,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 from scripts.code_intelligence import analyze_python_source
+from scripts.evidence_records import build_evidence_bundle, build_evidence_record, build_finding
 
 API_ROOT = "https://api.github.com"
 PAGE_SIZE = 100
@@ -262,6 +263,8 @@ def extract_source_locations(log_excerpts: list[dict[str, Any]], repository: str
                 locations.setdefault((raw_path, line_number), {
                     "path": raw_path, "line": line_number,
                     "job": excerpt.get("job"), "step": excerpt.get("step"),
+                    "log_entry": excerpt.get("file"),
+                    "evidence_status": excerpt.get("status") or "available",
                 })
                 if len(locations) >= 10:
                     return list(locations.values())
@@ -486,26 +489,90 @@ def rank_changed_file_candidates(
     changed_files: list[dict[str, Any]],
     log_excerpts: list[dict[str, Any]],
     repository: str,
+    *,
+    run_id: int | str | None = None,
+    run_url: str | None = None,
+    collected_at: str | None = None,
 ) -> dict[str, Any]:
-    """Rank changed files only when exact paths occur in failed-log source locations."""
+    """Rank changed files and attach typed, source-linked evidence records."""
     locations = extract_source_locations(log_excerpts, repository)
     by_path: dict[str, list[dict[str, Any]]] = {}
     for location in locations:
         by_path.setdefault(location["path"], []).append(location)
 
+    collected_at = collected_at or utc_now().isoformat()
     ranked = []
     unranked = []
+    evidence_records = []
+    observations = []
+    interpretations = []
     for changed in changed_files:
         filename = changed.get("filename")
         if not isinstance(filename, str) or not filename:
             continue
         matches = by_path.get(filename, [])
         if matches:
+            candidate_evidence = []
+            for location in matches:
+                evidence_status = location.get("evidence_status")
+                if evidence_status not in {
+                    "available", "unavailable", "redacted", "truncated",
+                    "stale", "conflicting", "incomplete",
+                }:
+                    evidence_status = "incomplete"
+                evidence = build_evidence_record(
+                    kind="failed_workflow_log_source_location",
+                    source={
+                        "repository": repository,
+                        "workflow_run_id": run_id,
+                        "workflow_run_url": run_url,
+                        "log_entry": location.get("log_entry"),
+                        "job": location.get("job"),
+                        "step": location.get("step"),
+                        "path": location["path"],
+                        "line": location["line"],
+                    },
+                    provenance="github_actions_failed_job_log_excerpt",
+                    collected_at=collected_at,
+                    status=evidence_status,
+                )
+                evidence_records.append(evidence)
+                candidate_evidence.append(evidence)
+                observations.append(build_finding(
+                    finding_type="observation",
+                    claim=(
+                        f"Failed-run log excerpt references {location['path']} "
+                        f"at line {location['line']}."
+                    ),
+                    evidence_refs=[evidence["evidence_id"]],
+                    confidence={
+                        "level": "high",
+                        "basis": "file-and-line reference parsed directly from a failed-job log excerpt",
+                        "scope": "log_reference_only",
+                    },
+                    created_at=collected_at,
+                    limitations=["A log reference does not establish that the referenced code caused the failure."],
+                ))
+            interpretation = build_finding(
+                finding_type="derived_result",
+                claim=f"Changed file {filename} overlaps a source path referenced by the failed-run logs.",
+                evidence_refs=[item["evidence_id"] for item in candidate_evidence],
+                confidence={
+                    "level": "high",
+                    "basis": "exact repository-relative path equality between changed-file metadata and failed-log source locations",
+                    "scope": "path_overlap_only",
+                },
+                created_at=collected_at,
+                limitations=["Path overlap identifies an investigation candidate; it is not causal proof."],
+            )
+            interpretations.append(interpretation)
             ranked.append({
                 "filename": filename,
                 "evidence": "exact_changed_file_path_in_failed_log_source_location",
                 "matched_reference_count": len(matches),
                 "source_locations": matches,
+                "evidence_refs": [item["evidence_id"] for item in candidate_evidence],
+                "finding_id": interpretation["finding_id"],
                 "certainty": "observed_path_overlap_not_causation",
             })
         else:
@@ -517,11 +584,18 @@ def rank_changed_file_candidates(
     ranked.sort(key=lambda item: (-item["matched_reference_count"], item["filename"]))
     for rank, candidate in enumerate(ranked, start=1):
         candidate["rank"] = rank
+    bundle = build_evidence_bundle(
+        evidence=evidence_records,
+        observations=observations,
+        interpretations=interpretations,
+        recommendations=[],
+    )
     return {
         "status": "ranked_candidates_available" if ranked else "insufficient_failure_path_evidence",
         "ranking_basis": "exact_repository_relative_path_overlap_with_failed_log_source_locations",
         "ranked_candidates": ranked,
         "unranked_changed_files": sorted(unranked, key=lambda item: item["filename"]),
+        "finding_bundle": bundle,
         "causality_established": False,
     }
 
@@ -639,8 +713,15 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
         incident["regression_file_candidates"] = rank_changed_file_candidates(
             incident["commit_comparison"].get("files", []),
             incident.get("log_excerpts", []), full_name,
+            run_id=run_id, run_url=run.get("html_url"),
         )
         incident["regression_attribution_status"] = incident["regression_file_candidates"]["status"]
+    incident["finding_bundle"] = (
+        incident.get("regression_file_candidates", {}).get("finding_bundle")
+        or build_evidence_bundle(
+            evidence=[], observations=[], interpretations=[], recommendations=[],
+        )
+    )
     return incident
 
 
@@ -1031,6 +1112,22 @@ def render_markdown(report: dict[str, Any]) -> str:
                         )
                     for candidate in candidates.get("unranked_changed_files", []):
                         lines.append(f"  - Unranked: {candidate['filename']} ({candidate['reason']})")
+                bundle = incident.get("finding_bundle")
+                if isinstance(bundle, dict):
+                    lines.append("- Typed evidence findings:")
+                    for observation in bundle.get("observations", []):
+                        lines.append(
+                            f"  - Observation: {observation['claim']} "
+                            f"(confidence {observation['confidence']['level']}; collected {observation['created_at']})"
+                        )
+                    for interpretation in bundle.get("interpretations", []):
+                        lines.append(
+                            f"  - Interpretation: {interpretation['claim']} "
+                            f"(confidence {interpretation['confidence']['level']}; "
+                            f"evidence refs {len(interpretation['evidence_refs'])})"
+                        )
+                    for evaluation in bundle.get("evaluations", []):
+                        lines.append(f"  - Evidence validation: {evaluation['status']} ({len(evaluation['issues'])} issue(s))")
                 lines.append(f"- Test candidate discovery: {incident.get('test_candidate_status', 'not_attempted')}")
                 test_candidates = incident.get("test_candidates")
                 if isinstance(test_candidates, dict):
