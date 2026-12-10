@@ -1,5 +1,8 @@
+import tempfile
 import unittest
+from pathlib import Path
 
+from scripts.repository_index import index_repository
 from scripts.module_graph import build_module_graph, compare_module_graphs
 
 
@@ -58,6 +61,39 @@ class ModuleGraphTests(unittest.TestCase):
         self.assertEqual(len(resolved), 2)
         self.assertTrue(all(e["source_location"]["line"] in (4, 7) for e in resolved))
         self.assertTrue(any(e["target_name"] == "pkg.b" for e in resolved))
+
+    def test_relative_import_is_resolved_from_repository_index_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "pkg").mkdir()
+            (root / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "pkg" / "a.py").write_text("from . import b\\n", encoding="utf-8")
+            (root / "pkg" / "b.py").write_text("VALUE = 1\\n", encoding="utf-8")
+            indexed = index_repository(root)
+        graph = self.build(indexed)
+        edge = next(e for e in graph["edges"] if e["source_module"] == "pkg.a")
+        self.assertEqual(edge["target_name"], "pkg.b")
+        self.assertEqual(edge["resolution"], "resolved")
+
+    def test_package_reexport_resolves_to_implementation_module(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "pkg").mkdir()
+            (root / "pkg" / "__init__.py").write_text(
+                "from .impl import helper\\n", encoding="utf-8"
+            )
+            (root / "pkg" / "impl.py").write_text(
+                "def helper():\\n    return 1\\n", encoding="utf-8"
+            )
+            (root / "client.py").write_text(
+                "from pkg import helper\\n", encoding="utf-8"
+            )
+            indexed = index_repository(root)
+        graph = self.build(indexed)
+        edge = next(e for e in graph["edges"] if e["source_module"] == "client")
+        self.assertEqual(edge["kind"], "import_reexport")
+        self.assertEqual(edge["target_name"], "pkg.impl")
+        self.assertEqual(edge["symbol_resolution"], "resolved")
 
     def test_star_import_is_retained_but_marked_unsupported(self):
         data = index(
