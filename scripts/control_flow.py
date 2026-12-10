@@ -13,9 +13,13 @@ import json
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "1.1"
 SUPPORTED_INDEX_SCHEMAS = {"1.0", "1.1"}
 FUNCTION_KINDS = {"function", "async_function"}
+SIMPLE_STATEMENT_TYPES = (
+    ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete,
+    ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal,
+)
 
 
 def _stable_id(symbol_id: str, kind: str, line: int, column: int, ordinal: int) -> str:
@@ -29,6 +33,7 @@ class _FunctionCFG:
         self.source = source
         self.path = path
         self.nodes: list[dict[str, Any]] = []
+        self.node_by_id: dict[str, dict[str, Any]] = {}
         self.edges: list[dict[str, Any]] = []
         self.ordinal = 0
         self.unsupported: list[dict[str, Any]] = []
@@ -40,20 +45,26 @@ class _FunctionCFG:
         node_id = _stable_id(
             self.symbol["id"], kind, line, column, self.ordinal
         )
-        self.nodes.append({
+        record = {
             "id": node_id, "kind": kind, "label": label[:400],
             "source_location": {
                 "path": self.path, "line": line, "column": column,
                 "end_line": end_line or line,
             },
-        })
+        }
+        self.nodes.append(record)
+        self.node_by_id[node_id] = record
         return node_id
 
     def _edge(self, source: str, target: str, kind: str,
               certainty: str = "structural") -> None:
+        source_node = self.node_by_id[source]
+        target_node = self.node_by_id[target]
         self.edges.append({
             "source": source, "target": target, "kind": kind,
             "certainty": certainty,
+            "source_location": dict(source_node["source_location"]),
+            "target_source_location": dict(target_node["source_location"]),
         })
 
     def _label(self, node: ast.AST) -> str:
@@ -240,16 +251,33 @@ class _FunctionCFG:
             self._potential_exceptions(node, exception_targets, unhandled_exception)
             return node
 
-        kind = "assert" if isinstance(statement, ast.Assert) else "statement"
+        if isinstance(statement, ast.Assert):
+            node = self._node("assert_condition", line, column, self._label(statement), end_line)
+            self._edge(node, successor, "assert_pass")
+            for target in exception_targets:
+                self._edge(node, target, "assertion_error_to_handler", "potential")
+            self._edge(
+                node, unhandled_exception or self.exit_id,
+                "assertion_error_unhandled", "potential",
+            )
+            return node
+
         if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             kind = "definition"
         elif isinstance(statement, ast.Pass):
             kind = "pass"
+        elif isinstance(statement, SIMPLE_STATEMENT_TYPES):
+            kind = "statement"
+        else:
+            kind = "unsupported_statement"
+            self.unsupported.append({
+                "path": self.path, "line": line,
+                "kind": "unsupported_statement",
+                "node_type": type(statement).__name__,
+            })
         node = self._node(kind, line, column, self._label(statement), end_line)
         self._edge(node, successor, "normal")
         self._potential_exceptions(node, exception_targets, unhandled_exception)
-        if isinstance(statement, (ast.Try, getattr(ast, "TryStar", ast.Try))):
-            self.unsupported.append({"path": self.path, "line": line, "kind": type(statement).__name__})
         return node
 
     def build(self, function_node: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, Any]:
