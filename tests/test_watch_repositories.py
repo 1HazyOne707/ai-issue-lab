@@ -526,6 +526,7 @@ class RepositoryWatcherTests(unittest.TestCase):
             incident["regression_attribution_status"],
             "insufficient_history_no_prior_successful_run",
         )
+        self.assertEqual(incident["previous_successful_run_search"]["status"], "complete_no_match")
         self.assertEqual(incident["regression_file_candidates"]["ranked_candidates"], [])
 
     def test_failed_prior_success_lookup_is_not_reported_as_no_history(self):
@@ -539,6 +540,7 @@ class RepositoryWatcherTests(unittest.TestCase):
         ):
             incident = watch_repositories.build_ci_incident("acme/project", "token", run)
         self.assertEqual(incident["comparison_status"], "failed")
+        self.assertEqual(incident["previous_successful_run_search"]["status"], "partial")
         self.assertEqual(incident["regression_attribution_status"], "unavailable_commit_comparison")
         self.assertNotEqual(
             incident["regression_attribution_status"],
@@ -555,6 +557,7 @@ class RepositoryWatcherTests(unittest.TestCase):
             previous = watch_repositories.fetch_previous_successful_run("acme/project", "token", failed)
         self.assertEqual(previous["run_id"], 8)
         self.assertEqual(previous["url"], "prior")
+        self.assertEqual(previous["pages_searched"], 1)
         self.assertEqual(request.call_args.args[0], "/repos/acme/project/actions/workflows/4/runs")
 
     def test_previous_successful_run_paginates_past_runs_newer_than_failure(self):
