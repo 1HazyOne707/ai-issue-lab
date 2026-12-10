@@ -423,7 +423,7 @@ def fetch_previous_successful_run(
                 f"/repos/{full_name}/actions/workflows/{workflow_id}/runs", token,
                 {"branch": branch, "status": "success", "per_page": PAGE_SIZE, "page": page},
             )
-        except ScanBudgetExceeded as exc:
+        except (ScanBudgetExceeded, GitHubAPIError) as exc:
             exc.next_page = page
             exc.pages_collected = page - 1
             raise
@@ -475,7 +475,7 @@ def fetch_commit_comparison(
                 f"/repos/{full_name}/compare/{base_sha}...{head_sha}", token,
                 {"per_page": PAGE_SIZE, "page": page},
             )
-        except ScanBudgetExceeded as exc:
+        except (ScanBudgetExceeded, GitHubAPIError) as exc:
             exc.partial_items = files
             exc.next_page = page
             exc.pages_collected = page - 1
@@ -716,10 +716,10 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
             else "unavailable"
         )
     except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred, ValueError, TypeError) as exc:
-        partial_jobs = exc.partial_items if isinstance(exc, ScanBudgetExceeded) else None
-        if isinstance(exc, ScanBudgetExceeded):
+        partial_jobs = getattr(exc, "partial_items", None)
+        if getattr(exc, "next_page", None) is not None:
             incident["jobs_next_page"] = exc.next_page
-            incident["jobs_pages_collected"] = exc.pages_collected
+            incident["jobs_pages_collected"] = getattr(exc, "pages_collected", None)
         if partial_jobs:
             incident["failed_jobs"] = [
                 {
@@ -779,7 +779,24 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
                 }
                 incident["commit_comparison_status"] = "partial_budget"
                 incident["evidence_errors"].append(f"commit diff since previous success: {exc}")
-            except (GitHubAPIError, RateLimitDeferred) as exc:
+            except GitHubAPIError as exc:
+                partial_files = getattr(exc, "partial_items", None)
+                if partial_files is not None:
+                    incident["commit_comparison"] = {
+                        "base_sha": previous["head_sha"],
+                        "head_sha": incident["head_sha"],
+                        "files_status": "partial_api_error",
+                        "files": partial_files,
+                        "commits_status": "partial_or_unavailable",
+                        "commits": [],
+                        "next_page": getattr(exc, "next_page", None),
+                        "pages_collected": getattr(exc, "pages_collected", None),
+                    }
+                    incident["commit_comparison_status"] = "partial_api_error"
+                else:
+                    incident["commit_comparison_status"] = "failed"
+                incident["evidence_errors"].append(f"commit diff since previous success: {exc}")
+            except RateLimitDeferred as exc:
                 incident["commit_comparison_status"] = "failed"
                 incident["evidence_errors"].append(f"commit diff since previous success: {exc}")
         else:
@@ -816,10 +833,10 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
     except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred) as exc:
         incident["comparison_status"] = "failed"
         incident["commit_comparison_status"] = "not_attempted"
-        if isinstance(exc, ScanBudgetExceeded):
+        if getattr(exc, "next_page", None) is not None:
             incident["previous_successful_run_search"] = {
                 "status": "partial", "next_page": exc.next_page,
-                "pages_collected": exc.pages_collected, "reason": str(exc),
+                "pages_collected": getattr(exc, "pages_collected", None), "reason": str(exc),
             }
         else:
             incident["previous_successful_run_search"] = {"status": "failed", "reason": str(exc)}
