@@ -293,6 +293,22 @@ class RepositoryWatcherTests(unittest.TestCase):
             {"qualified"},
         )
 
+    def test_extract_source_locations_preserves_distinct_log_provenance(self):
+        excerpt = 'File "/home/runner/work/project/project/src/worker.py", line 27, in run'
+        logs = [
+            {"job": "unit-tests", "step": "pytest", "file": "tests.log", "excerpt": excerpt},
+            {"job": "integration-tests", "step": "integration", "file": "integration.log", "excerpt": excerpt},
+        ]
+        locations = watch_repositories.extract_source_locations(logs, "acme/project")
+        self.assertEqual(len(locations), 2)
+        self.assertEqual(
+            {(item["job"], item["step"], item["log_entry"]) for item in locations},
+            {
+                ("unit-tests", "pytest", "tests.log"),
+                ("integration-tests", "integration", "integration.log"),
+            },
+        )
+
     def test_extract_source_locations_normalizes_runner_paths_and_rejects_outside_paths(self):
         excerpts = [{
             "job": "tests", "step": "pytest",
