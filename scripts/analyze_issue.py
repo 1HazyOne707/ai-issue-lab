@@ -13,6 +13,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+from scripts.github_api import (
+    RateLimitDeferred, ScanBudget, ScanBudgetExceeded,
+    current_budget, read_response_with_rate_limit_retry, use_budget,
+)
+
 API_ROOT = "https://api.github.com"
 PAGE_SIZE = 100
 
@@ -32,8 +37,9 @@ def request_json(url: str, token: str) -> Any:
         },
     )
     try:
-        with urlopen(request, timeout=30) as response:
-            payload = response.read()
+        payload = read_response_with_rate_limit_retry(request, timeout=30, opener=urlopen)
+    except (ScanBudgetExceeded, RateLimitDeferred):
+        raise
     except HTTPError as exc:
         try:
             error_data = json.loads(exc.read().decode("utf-8"))
@@ -73,21 +79,34 @@ def fetch_issue(owner: str, repo: str, issue_number: int, token: str) -> dict[st
 def fetch_comments(owner: str, repo: str, issue_number: int, token: str) -> list[dict[str, Any]]:
     comments: list[dict[str, Any]] = []
     page = 1
-    while True:
-        url = (
-            f"{API_ROOT}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
-            f"/issues/{issue_number}/comments?per_page={PAGE_SIZE}&page={page}"
-        )
-        page_items = request_json(url, token)
+    budget = current_budget()
+    max_pages = budget.max_pages if budget is not None else 100
+    while page <= max_pages:
+        try:
+            if budget is not None:
+                budget.consume_page()
+            url = (
+                f"{API_ROOT}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+                f"/issues/{issue_number}/comments?per_page={PAGE_SIZE}&page={page}"
+            )
+            page_items = request_json(url, token)
+        except ScanBudgetExceeded as exc:
+            exc.partial_items = comments
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            raise
         if not isinstance(page_items, list):
             raise GitHubAPIError(f"Comments page {page} was not a JSON array")
         if any(not isinstance(item, dict) for item in page_items):
             raise GitHubAPIError(f"Comments page {page} contains an invalid item")
         comments.extend(page_items)
         if len(page_items) < PAGE_SIZE:
-            break
+            return comments
         page += 1
-    return comments
+    raise ScanBudgetExceeded(
+        f"comment pagination reached the {max_pages}-page safety limit",
+        resource="pages", partial_items=comments, next_page=page, pages_collected=page - 1,
+    )
 
 
 def parse_body_sections(body: str) -> list[dict[str, Any]]:
@@ -134,6 +153,7 @@ def build_report(
     issue_number: int,
     issue: dict[str, Any],
     comments: list[dict[str, Any]],
+    collection_status: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     issue_url = issue.get("html_url", f"https://github.com/{owner}/{repo}/issues/{issue_number}")
     body = issue.get("body") or ""
@@ -220,6 +240,10 @@ def build_report(
         },
         "comments": comment_records,
         "evidence": evidence,
+        "collection": collection_status or {
+            "status": "complete",
+            "comments_collected": len(comment_records),
+        },
     }
 
 
@@ -235,6 +259,13 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Author: {issue.get('author') or 'unknown'}",
         f"- Labels: {', '.join(issue.get('labels') or []) or 'none'}",
         f"- Comments: {analysis['activity']['comment_count']}",
+        "",
+        "## Collection coverage",
+        "",
+        f"- Status: {(report.get('collection') or {}).get('status', 'unknown')}",
+        f"- Comments collected: {(report.get('collection') or {}).get('comments_collected', analysis['activity']['comment_count'])}",
+        f"- Next page: {(report.get('collection') or {}).get('next_page', 'none')}",
+        f"- Budget: {(report.get('collection') or {}).get('budget', {}).get('used', {})}",
         "",
         "## Evidence-based summary",
         "",
@@ -295,6 +326,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--repo", required=True)
     parser.add_argument("--issue", required=True, type=int)
     parser.add_argument("--output-dir", type=Path, default=Path("issue-report"))
+    parser.add_argument("--max-requests", type=int, default=200)
+    parser.add_argument("--max-pages", type=int, default=50)
+    parser.add_argument("--max-repositories", type=int, default=1)
+    parser.add_argument("--max-elapsed-seconds", type=float, default=240)
     return parser.parse_args()
 
 
@@ -305,19 +340,48 @@ def main() -> int:
         token = os.environ.get("GITHUB_TOKEN", "")
         if not token:
             raise ValueError("GITHUB_TOKEN is required")
-        issue = fetch_issue(args.owner, args.repo, args.issue, token)
-        comments = fetch_comments(args.owner, args.repo, args.issue, token)
-        report = build_report(args.owner, args.repo, args.issue, issue, comments)
-        json_path, markdown_path = write_report(report, args.output_dir)
-    except (GitHubAPIError, OSError, ValueError) as exc:
+        budget = ScanBudget(
+            max_requests=args.max_requests,
+            max_pages=args.max_pages,
+            max_repositories=args.max_repositories,
+            max_elapsed_seconds=args.max_elapsed_seconds,
+        )
+        with use_budget(budget):
+            budget.consume_repository()
+            issue = fetch_issue(args.owner, args.repo, args.issue, token)
+            collection_status: dict[str, Any]
+            try:
+                comments = fetch_comments(args.owner, args.repo, args.issue, token)
+                collection_status = {
+                    "status": "complete",
+                    "comments_collected": len(comments),
+                    "comments_pages_collected": budget.pages,
+                    "budget": budget.snapshot(),
+                }
+            except ScanBudgetExceeded as exc:
+                comments = exc.partial_items or []
+                collection_status = {
+                    "status": "partial",
+                    "comments_collected": len(comments),
+                    "comments_pages_collected": exc.pages_collected or 0,
+                    "next_page": exc.next_page,
+                    "deferred_reason": str(exc),
+                    "budget": budget.snapshot(),
+                }
+            report = build_report(
+                args.owner, args.repo, args.issue, issue, comments, collection_status,
+            )
+            json_path, markdown_path = write_report(report, args.output_dir)
+    except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred, OSError, ValueError) as exc:
         print(f"Issue analysis failed: {exc}", file=sys.stderr)
         return 1
 
     print(f"Fetched issue #{args.issue} and {len(comments)} comments")
+    print(f"Collection status: {report['collection']['status']}")
+    print(f"Budget: {json.dumps(report['collection']['budget']['used'], sort_keys=True)}")
     print(f"JSON report: {json_path}")
     print(f"Markdown report: {markdown_path}")
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())
