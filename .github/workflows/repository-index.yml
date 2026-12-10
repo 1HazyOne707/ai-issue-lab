@@ -1,0 +1,29 @@
+name: Repository Index Tests
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/repository_index.py'
+      - 'tests/test_repository_index.py'
+      - '.github/workflows/repository-index.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/repository_index.py'
+      - 'tests/test_repository_index.py'
+      - '.github/workflows/repository-index.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  repository-index:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run repository index behavioral tests
+        run: python -m unittest discover -s tests -v
