@@ -335,6 +335,52 @@ def build_change_impact(
     direct_callers.sort(key=lambda item: (item["module"] or "", item["path"] or "", item["line"] or 0, item["expression"] or "", item["side"]))
     direct_call_modules = {item["module"] for item in direct_callers if item.get("module")}
     direct_modules = sorted(set(direct_modules) | direct_call_modules)
+
+    # Build a reverse symbol-call graph from statically indexed candidates.
+    call_reverse: dict[str, set[str]] = defaultdict(set)
+    symbol_records: dict[str, dict[str, Any]] = {}
+    for index in (before_index, after_index):
+        by_path_name: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        for symbol in index.get("symbols", []):
+            symbol_records[symbol["id"]] = symbol
+            by_path_name[(symbol.get("path", ""), symbol.get("qualified_name", ""))].append(symbol)
+        for call in index.get("call_edges", []):
+            caller_name = call.get("caller")
+            caller_matches = by_path_name.get((call.get("path", ""), caller_name), [])
+            if len(caller_matches) != 1:
+                continue
+            caller_id = caller_matches[0]["id"]
+            for candidate_id in call.get("candidate_symbol_ids", []):
+                call_reverse[candidate_id].add(caller_id)
+    direct_caller_ids: set[str] = set()
+    for changed_id in changed_symbol_ids:
+        direct_caller_ids.update(call_reverse.get(changed_id, set()))
+    direct_caller_ids -= changed_symbol_ids
+    transitive_caller_ids: set[str] = set()
+    pending_callers = deque(sorted(direct_caller_ids))
+    seen_callers = set(changed_symbol_ids) | direct_caller_ids
+    while pending_callers:
+        current = pending_callers.popleft()
+        for caller_id in sorted(call_reverse.get(current, set())):
+            if caller_id not in seen_callers:
+                seen_callers.add(caller_id)
+                transitive_caller_ids.add(caller_id)
+                pending_callers.append(caller_id)
+    transitive_candidate_callers = [
+        {
+            "symbol_id": symbol_id,
+            "qualified_name": symbol_records[symbol_id].get("qualified_name"),
+            "module": symbol_records[symbol_id].get("module"),
+            "path": symbol_records[symbol_id].get("path"),
+            "line": symbol_records[symbol_id].get("line"),
+            "certainty": "candidate",
+        }
+        for symbol_id in sorted(transitive_caller_ids) if symbol_id in symbol_records
+    ]
+    transitive_call_modules = {
+        item["module"] for item in transitive_candidate_callers if item.get("module")
+    }
+
     reverse_dependencies: dict[str, set[str]] = defaultdict(set)
     for source, targets in combined_adjacency.items():
         for target in targets:
@@ -403,7 +449,7 @@ def build_change_impact(
         "impact": {
             "changed_modules": sorted(changed_modules),
             "direct_dependent_modules": direct_modules,
-            "transitive_candidate_modules": transitive_modules,
+            "transitive_candidate_modules": sorted(set(transitive_modules) | transitive_call_modules),
             "direct_symbol_callers": direct_callers,
             "unknown_call_sites": unknown_calls,
             "test_impact": {
