@@ -10,8 +10,10 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from scripts import watch_repositories
+from scripts.github_api import ScanBudget, ScanBudgetExceeded, use_budget
 
 
 class RepositoryWatcherTests(unittest.TestCase):
@@ -115,6 +117,84 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertEqual(calls, [1, 2])
         self.assertEqual(len(runs), 101)
         self.assertEqual(warnings, [])
+
+    def test_explicit_repository_resolution_is_bounded_before_api_calls(self):
+        budget = ScanBudget(max_requests=10, max_pages=10, max_repositories=1, max_elapsed_seconds=30)
+        with use_budget(budget), patch.object(
+            watch_repositories, "request_json",
+            return_value={"full_name": "acme/one", "private": False, "archived": False},
+        ) as request:
+            repositories, scope, errors = watch_repositories.select_repositories(
+                "acme", "token", ["acme/one", "acme/two"],
+            )
+        self.assertEqual(scope, "explicit_allowlist")
+        self.assertEqual([item["full_name"] for item in repositories], ["acme/one"])
+        self.assertEqual(request.call_count, 1)
+        self.assertTrue(any("1 remaining selection(s) were deferred" in error for error in errors))
+
+    def test_collection_page_budget_returns_partial_items_and_next_page(self):
+        page = [{"id": index} for index in range(watch_repositories.PAGE_SIZE)]
+        budget = ScanBudget(max_requests=10, max_pages=1, max_repositories=1, max_elapsed_seconds=30)
+        with use_budget(budget), patch.object(watch_repositories, "request_json", return_value=page):
+            with self.assertRaises(ScanBudgetExceeded) as raised:
+                watch_repositories.collection("/repos/acme/project/issues", "token")
+        self.assertEqual(len(raised.exception.partial_items), watch_repositories.PAGE_SIZE)
+        self.assertEqual(raised.exception.next_page, 2)
+        self.assertEqual(budget.exhausted_reason, "pages")
+
+    def test_workflow_run_page_limit_returns_warning_and_marks_budget(self):
+        now = watch_repositories.utc_now()
+        page = [
+            {"id": index, "updated_at": now.isoformat()}
+            for index in range(watch_repositories.PAGE_SIZE)
+        ]
+        budget = ScanBudget(max_requests=10, max_pages=1, max_repositories=1, max_elapsed_seconds=30)
+        with use_budget(budget), patch.object(
+            watch_repositories, "request_json",
+            return_value={"total_count": 200, "workflow_runs": page},
+        ):
+            runs, warnings = watch_repositories.fetch_workflow_runs(
+                "acme/project", "token", now - timedelta(hours=1),
+            )
+        self.assertEqual(len(runs), watch_repositories.PAGE_SIZE)
+        self.assertTrue(any("safety limit" in warning for warning in warnings))
+        self.assertEqual(budget.exhausted_reason, "pages")
+
+    def test_workflow_run_page_warning_prevents_checkpoint_advance(self):
+        previous = "2026-12-07T08:00:00+00:00"
+        repo_state = {"last_successful_scan": previous, "seen": {}}
+        with patch.object(watch_repositories, "collection", return_value=[]), patch.object(
+            watch_repositories, "fetch_workflow_runs",
+            return_value=([], ["workflow run pagination reached the page safety limit"]),
+        ):
+            _, errors, warnings, complete = watch_repositories.scan_repository(
+                "acme/project", "token", repo_state, 24,
+            )
+        self.assertFalse(complete)
+        self.assertEqual(errors, [])
+        self.assertTrue(warnings)
+        self.assertEqual(repo_state["last_successful_scan"], previous)
+
+    def test_request_json_retries_github_secondary_rate_limit(self):
+        class FakeResponse:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self):
+                return b'{"login":"acme"}'
+
+        error = HTTPError(
+            "https://api.github.com/user", 403, "Forbidden",
+            {"Retry-After": "0"}, io.BytesIO(b'{"message":"secondary rate limit"}'),
+        )
+        with patch.object(watch_repositories, "urlopen", side_effect=[error, FakeResponse()]) as opener, patch(
+            "scripts.github_api.time.sleep"
+        ) as sleep:
+            result = watch_repositories.request_json("/user", "token")
+        self.assertEqual(result["login"], "acme")
+        self.assertEqual(opener.call_count, 2)
+        sleep.assert_called_once_with(0.0)
 
     def test_extract_failed_log_excerpts_matches_failed_job_and_step(self):
         archive_buffer = io.BytesIO()
@@ -222,6 +302,33 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertIn("[REDACTED]", comparison["files"][0]["patch"])
         self.assertIn("patch excerpt truncated", comparison["files"][0]["patch"])
         self.assertIn("base...head", request.call_args.args[0])
+
+    def test_commit_comparison_uses_configured_global_page_budget(self):
+        pages = []
+        for page_number in range(3):
+            pages.append({
+                "status": "ahead", "html_url": "https://example.test/compare/base...head",
+                "commits": [],
+                "files": [
+                    {"filename": f"src/page{page_number}-file{index}.py", "status": "modified"}
+                    for index in range(watch_repositories.PAGE_SIZE)
+                ],
+            })
+        pages.append({
+            "status": "ahead", "html_url": "https://example.test/compare/base...head",
+            "commits": [], "files": [{"filename": "src/final.py", "status": "modified"}],
+        })
+        budget = ScanBudget(max_requests=20, max_pages=4, max_repositories=1, max_elapsed_seconds=30)
+        with use_budget(budget), patch.object(
+            watch_repositories, "request_json", side_effect=pages,
+        ) as request:
+            comparison = watch_repositories.fetch_commit_comparison(
+                "acme/project", "token", "base", "head",
+            )
+        self.assertEqual(request.call_count, 4)
+        self.assertEqual(budget.pages, 4)
+        self.assertEqual(comparison["files_status"], "complete")
+        self.assertEqual(len(comparison["files"]), 301)
 
     def test_fetch_commit_comparison_preserves_commit_metadata(self):
         payload = {
@@ -446,7 +553,28 @@ class RepositoryWatcherTests(unittest.TestCase):
             incident["regression_attribution_status"],
             "insufficient_history_no_prior_successful_run",
         )
+        self.assertEqual(incident["previous_successful_run_search"]["status"], "complete_no_match")
         self.assertEqual(incident["regression_file_candidates"]["ranked_candidates"], [])
+
+    def test_failed_prior_success_lookup_is_not_reported_as_no_history(self):
+        run = {
+            "id": 42, "workflow_id": 5, "head_sha": "failed-sha",
+            "created_at": "2026-12-07T10:00:00Z",
+        }
+        with patch.object(watch_repositories, "fetch_workflow_jobs", return_value=[]), patch.object(
+            watch_repositories, "fetch_previous_successful_run",
+            side_effect=ScanBudgetExceeded(
+                "page budget exhausted", resource="pages", next_page=1, pages_collected=0,
+            ),
+        ):
+            incident = watch_repositories.build_ci_incident("acme/project", "token", run)
+        self.assertEqual(incident["comparison_status"], "failed")
+        self.assertEqual(incident["previous_successful_run_search"]["status"], "partial")
+        self.assertEqual(incident["regression_attribution_status"], "unavailable_commit_comparison")
+        self.assertNotEqual(
+            incident["regression_attribution_status"],
+            "insufficient_history_no_prior_successful_run",
+        )
 
     def test_previous_successful_run_matches_same_workflow_and_branch_before_failure(self):
         failed = {"id": 9, "workflow_id": 4, "head_branch": "main", "created_at": "2026-12-07T12:00:00Z"}
@@ -458,7 +586,61 @@ class RepositoryWatcherTests(unittest.TestCase):
             previous = watch_repositories.fetch_previous_successful_run("acme/project", "token", failed)
         self.assertEqual(previous["run_id"], 8)
         self.assertEqual(previous["url"], "prior")
+        self.assertEqual(previous["pages_searched"], 1)
         self.assertEqual(request.call_args.args[0], "/repos/acme/project/actions/workflows/4/runs")
+
+    def test_previous_successful_run_paginates_past_runs_newer_than_failure(self):
+        failed = {
+            "id": 9, "workflow_id": 4, "head_branch": "main",
+            "created_at": "2026-12-07T12:00:00Z",
+        }
+        first_page = {
+            "workflow_runs": [
+                {
+                    "id": index, "conclusion": "success",
+                    "created_at": "2026-12-07T13:00:00Z",
+                    "head_branch": "main",
+                }
+                for index in range(watch_repositories.PAGE_SIZE)
+            ],
+        }
+        second_page = {"workflow_runs": [{
+            "id": 8, "conclusion": "success", "created_at": "2026-12-07T11:00:00Z",
+            "head_sha": "prior-sha", "head_branch": "main", "html_url": "prior-run",
+        }]}
+        with patch.object(
+            watch_repositories, "request_json", side_effect=[first_page, second_page],
+        ) as request:
+            previous = watch_repositories.fetch_previous_successful_run(
+                "acme/project", "token", failed,
+            )
+        self.assertEqual(previous["run_id"], 8)
+        self.assertEqual(previous["url"], "prior-run")
+        self.assertEqual(request.call_args_list[0].args[2]["page"], 1)
+        self.assertEqual(request.call_args_list[1].args[2]["page"], 2)
+
+    def test_previous_successful_run_page_budget_reports_incomplete_history(self):
+        failed = {
+            "id": 9, "workflow_id": 4, "head_branch": "main",
+            "created_at": "2026-12-07T12:00:00Z",
+        }
+        page = {
+            "workflow_runs": [
+                {
+                    "id": index, "conclusion": "success",
+                    "created_at": "2026-12-07T13:00:00Z",
+                    "head_branch": "main",
+                }
+                for index in range(watch_repositories.PAGE_SIZE)
+            ],
+        }
+        budget = ScanBudget(max_requests=10, max_pages=1, max_repositories=1, max_elapsed_seconds=30)
+        with use_budget(budget), patch.object(watch_repositories, "request_json", return_value=page):
+            with self.assertRaises(ScanBudgetExceeded) as raised:
+                watch_repositories.fetch_previous_successful_run("acme/project", "token", failed)
+        self.assertEqual(raised.exception.next_page, 2)
+        self.assertEqual(raised.exception.pages_collected, 1)
+        self.assertEqual(budget.exhausted_reason, "pages")
 
     def test_ci_alert_targets_only_configured_recipient_and_contains_evidence_links(self):
         event = {
@@ -585,10 +767,15 @@ class RepositoryWatcherTests(unittest.TestCase):
             _, errors, warnings, complete = watch_repositories.scan_repository(
                 "acme/project", "token", repo_state, 24
             )
-        self.assertTrue(complete)
+        self.assertFalse(complete)
         self.assertEqual(errors, [])
         self.assertEqual(len(warnings), 1)
-        self.assertIn("workflow runs are not accessible", warnings[0])
+        self.assertIn("workflow run coverage incomplete", warnings[0])
+        self.assertIn("HTTP 403", warnings[0])
+        self.assertEqual(
+            repo_state["last_successful_scan"],
+            (now - timedelta(hours=1)).isoformat(),
+        )
 
     def test_incident_artifact_index_maps_run_to_report_artifact_and_expires_old_entries(self):
         now = watch_repositories.utc_now()
@@ -640,6 +827,8 @@ class RepositoryWatcherTests(unittest.TestCase):
             args = SimpleNamespace(
                 owner="acme", repositories=None, lookback_hours=24,
                 state_file=state_file, output_dir=output_dir,
+                max_requests=1200, max_pages=400, max_repositories=50,
+                max_elapsed_seconds=540,
             )
             event = {
                 "repository": "acme/project", "kind": "workflow_failure", "id": 42,
@@ -674,7 +863,9 @@ class RepositoryWatcherTests(unittest.TestCase):
                 state["incident_index"]["acme/project#42"]["artifact_name"],
                 "repository-activity-98765",
             )
-            self.assertEqual(report["schema_version"], "1.1")
+            self.assertEqual(report["schema_version"], "1.2")
+            self.assertEqual(report["budget"]["used"]["repositories"], 1)
+            self.assertEqual(report["scan_status"], "complete")
             self.assertEqual(report["watcher_run_id"], "98765")
             self.assertEqual(report["artifact_retention_days"], 30)
 

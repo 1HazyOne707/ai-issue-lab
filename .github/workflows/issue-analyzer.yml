@@ -15,6 +15,26 @@ on:
         description: Issue number
         required: true
         type: number
+      max_requests:
+        description: Maximum GitHub API request attempts
+        required: false
+        default: 200
+        type: number
+      max_pages:
+        description: Maximum comment collection pages
+        required: false
+        default: 50
+        type: number
+      max_repositories:
+        description: Maximum repositories (this workflow analyzes one target repository)
+        required: false
+        default: 1
+        type: number
+      max_elapsed_seconds:
+        description: Maximum collection time in seconds
+        required: false
+        default: 240
+        type: number
   push:
     branches: [main]
     paths:
@@ -61,12 +81,20 @@ jobs:
           OWNER: ${{ github.event.inputs.owner }}
           REPO: ${{ github.event.inputs.repo }}
           ISSUE: ${{ github.event.inputs.issue }}
+          MAX_REQUESTS: ${{ github.event.inputs.max_requests || '200' }}
+          MAX_PAGES: ${{ github.event.inputs.max_pages || '50' }}
+          MAX_REPOSITORIES: ${{ github.event.inputs.max_repositories || '1' }}
+          MAX_ELAPSED_SECONDS: ${{ github.event.inputs.max_elapsed_seconds || '240' }}
         run: |
           python scripts/analyze_issue.py \
             --owner "$OWNER" \
             --repo "$REPO" \
             --issue "$ISSUE" \
-            --output-dir issue-report
+            --output-dir issue-report \
+            --max-requests "$MAX_REQUESTS" \
+            --max-pages "$MAX_PAGES" \
+            --max-repositories "$MAX_REPOSITORIES" \
+            --max-elapsed-seconds "$MAX_ELAPSED_SECONDS"
       - name: Upload issue analysis report
         uses: actions/upload-artifact@v4
         with:

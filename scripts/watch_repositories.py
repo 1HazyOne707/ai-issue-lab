@@ -17,6 +17,10 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 from scripts.code_intelligence import analyze_python_source
+from scripts.github_api import (
+    RateLimitDeferred, ScanBudget, ScanBudgetExceeded, current_budget,
+    open_response_with_rate_limit_retry, read_response_with_rate_limit_retry, use_budget,
+)
 from scripts.evidence_records import build_evidence_bundle, build_evidence_record, build_finding
 
 API_ROOT = "https://api.github.com"
@@ -68,8 +72,9 @@ def request_json(path: str, token: str, params: dict[str, Any] | None = None) ->
         },
     )
     try:
-        with urlopen(request, timeout=30) as response:
-            payload = response.read()
+        payload = read_response_with_rate_limit_retry(request, timeout=30, opener=urlopen)
+    except (ScanBudgetExceeded, RateLimitDeferred):
+        raise
     except HTTPError as exc:
         try:
             message = json.loads(exc.read().decode("utf-8")).get("message", "unknown API error")
@@ -96,7 +101,7 @@ def request_bytes(path: str, token: str) -> bytes:
         },
     )
     try:
-        with urlopen(request, timeout=45) as response:
+        with open_response_with_rate_limit_retry(request, timeout=45, opener=urlopen) as response:
             declared_length = response.headers.get("Content-Length")
             if declared_length:
                 try:
@@ -113,6 +118,9 @@ def request_bytes(path: str, token: str) -> bytes:
                 total += len(chunk)
                 if total > MAX_LOG_ARCHIVE_BYTES:
                     raise GitHubAPIError("workflow log archive exceeds the download size limit")
+                budget = current_budget()
+                if budget is not None:
+                    budget._check_time()
                 chunks.append(chunk)
             return b"".join(chunks)
     except HTTPError as exc:
@@ -127,18 +135,37 @@ def request_bytes(path: str, token: str) -> bytes:
 
 def fetch_workflow_jobs(full_name: str, run_id: int, token: str) -> list[dict[str, Any]]:
     jobs: list[dict[str, Any]] = []
-    for page in range(1, 101):
-        payload = request_json(
-            f"/repos/{full_name}/actions/runs/{run_id}/jobs", token,
-            {"per_page": PAGE_SIZE, "page": page},
-        )
+    budget = current_budget()
+    max_pages = budget.max_pages if budget is not None else 100
+    for page in range(1, max_pages + 1):
+        try:
+            if budget is not None:
+                budget.consume_page()
+            payload = request_json(
+                f"/repos/{full_name}/actions/runs/{run_id}/jobs", token,
+                {"per_page": PAGE_SIZE, "page": page},
+            )
+        except (ScanBudgetExceeded, GitHubAPIError) as exc:
+            exc.partial_items = jobs
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            raise
         if not isinstance(payload, dict) or not isinstance(payload.get("jobs"), list):
-            raise GitHubAPIError("workflow jobs response is missing jobs array")
+            exc = GitHubAPIError("workflow jobs response is missing jobs array")
+            exc.partial_items = jobs
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            raise exc
         page_jobs = [job for job in payload["jobs"] if isinstance(job, dict)]
         jobs.extend(page_jobs)
         if len(page_jobs) < PAGE_SIZE:
             return jobs
-    raise GitHubAPIError("workflow jobs pagination reached the 100-page safety limit")
+    if budget is not None:
+        budget.exhausted_reason = budget.exhausted_reason or "pages"
+    raise ScanBudgetExceeded(
+        f"workflow job pagination reached the {max_pages}-page safety limit",
+        resource="pages", partial_items=jobs, next_page=max_pages + 1, pages_collected=max_pages,
+    )
 
 
 def _normalise_log_name(value: str) -> str:
@@ -325,6 +352,9 @@ def fetch_test_candidates(
     full_name: str, token: str, ref_sha: str, changed_files: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Locate convention-matched Python tests from the repository tree at a commit."""
+    budget = current_budget()
+    if budget is not None:
+        budget.consume_page()
     payload = request_json(
         f"/repos/{full_name}/git/trees/{quote(ref_sha, safe='')}", token,
         {"recursive": 1},
@@ -381,32 +411,55 @@ def fetch_test_candidates(
 def fetch_previous_successful_run(
     full_name: str, token: str, failed_run: dict[str, Any],
 ) -> dict[str, Any] | None:
+    """Find the nearest earlier success on the same workflow and branch within the page budget."""
     workflow_id = failed_run.get("workflow_id")
     branch = failed_run.get("head_branch")
     failed_created = parse_time(failed_run.get("created_at"), utc_now())
     if not workflow_id:
         return None
-    payload = request_json(
-        f"/repos/{full_name}/actions/workflows/{workflow_id}/runs", token,
-        {"branch": branch, "status": "success", "per_page": PAGE_SIZE},
+    budget = current_budget()
+    max_pages = budget.max_pages if budget is not None else 100
+    for page in range(1, max_pages + 1):
+        try:
+            if budget is not None:
+                budget.consume_page()
+            payload = request_json(
+                f"/repos/{full_name}/actions/workflows/{workflow_id}/runs", token,
+                {"branch": branch, "status": "success", "per_page": PAGE_SIZE, "page": page},
+            )
+        except (ScanBudgetExceeded, GitHubAPIError) as exc:
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            raise
+        if not isinstance(payload, dict) or not isinstance(payload.get("workflow_runs"), list):
+            exc = GitHubAPIError("previous successful workflow runs response is missing workflow_runs array")
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            raise exc
+        page_runs = [run for run in payload["workflow_runs"] if isinstance(run, dict)]
+        candidates = [
+            run for run in page_runs
+            if run.get("conclusion") == "success"
+            and run.get("id") != failed_run.get("id")
+            and (not branch or run.get("head_branch") == branch)
+            and parse_time(run.get("created_at"), failed_created) < failed_created
+        ]
+        if candidates:
+            previous = max(candidates, key=lambda run: parse_time(run.get("created_at"), failed_created))
+            return {
+                "run_id": previous.get("id"), "created_at": previous.get("created_at"),
+                "head_sha": previous.get("head_sha"), "head_branch": previous.get("head_branch"),
+                "url": previous.get("html_url"), "conclusion": previous.get("conclusion"),
+                "pages_searched": page,
+            }
+        if len(page_runs) < PAGE_SIZE:
+            return None
+    if budget is not None:
+        budget.exhausted_reason = budget.exhausted_reason or "pages"
+    raise ScanBudgetExceeded(
+        f"previous successful run search reached the {max_pages}-page limit without covering earlier history",
+        resource="pages", next_page=max_pages + 1, pages_collected=max_pages,
     )
-    if not isinstance(payload, dict) or not isinstance(payload.get("workflow_runs"), list):
-        raise GitHubAPIError("previous successful workflow runs response is missing workflow_runs array")
-    candidates = [
-        run for run in payload["workflow_runs"] if isinstance(run, dict)
-        and run.get("conclusion") == "success"
-        and run.get("id") != failed_run.get("id")
-        and parse_time(run.get("created_at"), failed_created) < failed_created
-    ]
-    if not candidates:
-        return None
-    previous = max(candidates, key=lambda run: parse_time(run.get("created_at"), failed_created))
-    return {
-        "run_id": previous.get("id"), "created_at": previous.get("created_at"),
-        "head_sha": previous.get("head_sha"), "head_branch": previous.get("head_branch"),
-        "url": previous.get("html_url"), "conclusion": previous.get("conclusion"),
-    }
-
 
 def fetch_commit_comparison(
     full_name: str, token: str, base_sha: str, head_sha: str,
@@ -420,13 +473,27 @@ def fetch_commit_comparison(
     comparison: dict[str, Any] | None = None
     files_status = "complete"
     commits_status = "unavailable"
-    for page in range(1, 4):
-        payload = request_json(
-            f"/repos/{full_name}/compare/{base_sha}...{head_sha}", token,
-            {"per_page": PAGE_SIZE, "page": page},
-        )
+    budget = current_budget()
+    max_pages = budget.max_pages if budget is not None else 3
+    for page in range(1, max_pages + 1):
+        try:
+            if budget is not None:
+                budget.consume_page()
+            payload = request_json(
+                f"/repos/{full_name}/compare/{base_sha}...{head_sha}", token,
+                {"per_page": PAGE_SIZE, "page": page},
+            )
+        except (ScanBudgetExceeded, GitHubAPIError) as exc:
+            exc.partial_items = files
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            raise
         if not isinstance(payload, dict) or not isinstance(payload.get("files"), list):
-            raise GitHubAPIError("commit comparison response is missing its files array")
+            exc = GitHubAPIError("commit comparison response is missing its files array")
+            exc.partial_items = files
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            raise exc
         if comparison is None:
             comparison = payload
         page_commits = payload.get("commits")
@@ -471,8 +538,10 @@ def fetch_commit_comparison(
             })
         if len(page_files) < PAGE_SIZE:
             break
-        if page == 3:
+        if page == max_pages:
             files_status = "partial_page_limit"
+            if budget is not None:
+                budget.exhausted_reason = budget.exhausted_reason or "pages"
             if len(page_commits or []) >= PAGE_SIZE:
                 commits_status = "partial_page_limit"
     assert comparison is not None
@@ -615,7 +684,9 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
         "conclusion": run.get("conclusion"), "branch": run.get("head_branch"),
         "head_sha": run.get("head_sha"), "created_at": run.get("created_at"),
         "run_url": run.get("html_url"), "failed_jobs": [], "log_excerpts": [],
-        "previous_successful_run": None, "evidence_errors": [],
+        "jobs_next_page": None, "jobs_pages_collected": None,
+        "previous_successful_run": None, "previous_successful_run_search": {"status": "not_attempted"},
+        "evidence_errors": [],
     }
     try:
         jobs = fetch_workflow_jobs(full_name, int(run_id), token)
@@ -635,22 +706,55 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
         ]
         incident["jobs_status"] = "retrieved"
         logs_failed = False
+        logs_deferred = False
         for job in jobs:
             if job.get("conclusion") not in FAILURE_CONCLUSIONS or not job.get("id"):
                 continue
             try:
                 archive = request_bytes(f"/repos/{full_name}/actions/jobs/{job['id']}/logs", token)
                 incident["log_excerpts"].extend(extract_failed_log_excerpts(archive, [job]))
-            except GitHubAPIError as exc:
+            except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred) as exc:
                 logs_failed = True
                 incident["evidence_errors"].append(f"logs for job {job.get('name')}: {exc}")
+                if isinstance(exc, (ScanBudgetExceeded, RateLimitDeferred)):
+                    logs_deferred = True
+                    break
         available_logs = any(item.get("status") == "available" for item in incident["log_excerpts"])
         truncated_logs = any(item.get("status") == "truncated" for item in incident["log_excerpts"])
-        incident["logs_status"] = "retrieved" if available_logs and not truncated_logs and not logs_failed else (
-            "partial" if available_logs else "truncated" if truncated_logs else "unavailable"
+        incident["logs_status"] = (
+            "partial" if logs_deferred and incident["log_excerpts"]
+            else "deferred" if logs_deferred
+            else "retrieved" if available_logs and not truncated_logs and not logs_failed
+            else "partial" if available_logs
+            else "truncated" if truncated_logs
+            else "unavailable"
         )
-    except (GitHubAPIError, ValueError, TypeError) as exc:
-        incident["jobs_status"] = "failed"
+    except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred, ValueError, TypeError) as exc:
+        partial_jobs = getattr(exc, "partial_items", None)
+        if getattr(exc, "next_page", None) is not None:
+            incident["jobs_next_page"] = exc.next_page
+            incident["jobs_pages_collected"] = getattr(exc, "pages_collected", None)
+        if partial_jobs:
+            incident["failed_jobs"] = [
+                {
+                    "job_id": job.get("id"), "name": job.get("name"),
+                    "conclusion": job.get("conclusion"), "url": job.get("html_url"),
+                    "failed_steps": [
+                        {
+                            "name": step.get("name"), "number": step.get("number"),
+                            "conclusion": step.get("conclusion"),
+                            "started_at": step.get("started_at"),
+                            "completed_at": step.get("completed_at"),
+                        }
+                        for step in job.get("steps", []) if isinstance(step, dict)
+                        and step.get("conclusion") in FAILURE_CONCLUSIONS
+                    ],
+                }
+                for job in partial_jobs if job.get("conclusion") in FAILURE_CONCLUSIONS
+            ]
+            incident["jobs_status"] = "partial"
+        else:
+            incident["jobs_status"] = "failed"
         incident["logs_status"] = "not_attempted"
         incident["evidence_errors"].append(f"failed job details: {exc}")
     incident["commit_comparison"] = None
@@ -660,15 +764,53 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
     incident["test_candidate_status"] = "not_attempted"
     try:
         incident["previous_successful_run"] = fetch_previous_successful_run(full_name, token, run)
-        incident["comparison_status"] = "matched" if incident["previous_successful_run"] else "no_prior_successful_run_found"
         previous = incident["previous_successful_run"]
+        if previous:
+            incident["previous_successful_run_search"] = {
+                "status": "matched", "pages_searched": previous.get("pages_searched"),
+            }
+        elif run.get("workflow_id"):
+            incident["previous_successful_run_search"] = {"status": "complete_no_match"}
+        else:
+            incident["previous_successful_run_search"] = {"status": "unavailable_missing_workflow_id"}
+        incident["comparison_status"] = "matched" if previous else "no_prior_successful_run_found"
         if previous and previous.get("head_sha") and incident.get("head_sha"):
             try:
                 incident["commit_comparison"] = fetch_commit_comparison(
                     full_name, token, str(previous["head_sha"]), str(incident["head_sha"]),
                 )
                 incident["commit_comparison_status"] = incident["commit_comparison"]["files_status"]
+            except ScanBudgetExceeded as exc:
+                incident["commit_comparison"] = {
+                    "base_sha": previous["head_sha"],
+                    "head_sha": incident["head_sha"],
+                    "files_status": "partial_budget",
+                    "files": exc.partial_items or [],
+                    "commits_status": "partial_or_unavailable",
+                    "commits": [],
+                    "next_page": exc.next_page,
+                    "pages_collected": exc.pages_collected,
+                }
+                incident["commit_comparison_status"] = "partial_budget"
+                incident["evidence_errors"].append(f"commit diff since previous success: {exc}")
             except GitHubAPIError as exc:
+                partial_files = getattr(exc, "partial_items", None)
+                if partial_files is not None:
+                    incident["commit_comparison"] = {
+                        "base_sha": previous["head_sha"],
+                        "head_sha": incident["head_sha"],
+                        "files_status": "partial_api_error",
+                        "files": partial_files,
+                        "commits_status": "partial_or_unavailable",
+                        "commits": [],
+                        "next_page": getattr(exc, "next_page", None),
+                        "pages_collected": getattr(exc, "pages_collected", None),
+                    }
+                    incident["commit_comparison_status"] = "partial_api_error"
+                else:
+                    incident["commit_comparison_status"] = "failed"
+                incident["evidence_errors"].append(f"commit diff since previous success: {exc}")
+            except RateLimitDeferred as exc:
                 incident["commit_comparison_status"] = "failed"
                 incident["evidence_errors"].append(f"commit diff since previous success: {exc}")
         else:
@@ -680,8 +822,10 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
                     full_name, token, str(incident["head_sha"]), changed_files,
                 )
                 incident["test_candidate_status"] = incident["test_candidates"]["status"]
-            except GitHubAPIError as exc:
-                incident["test_candidate_status"] = "failed"
+            except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred) as exc:
+                incident["test_candidate_status"] = (
+                    "deferred_budget" if isinstance(exc, ScanBudgetExceeded) else "failed"
+                )
                 incident["evidence_errors"].append(f"test candidate discovery: {exc}")
         else:
             incident["test_candidate_status"] = "unavailable_no_changed_files_or_failed_sha"
@@ -693,23 +837,32 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
                 incident["source_context_status"] = (
                     "retrieved" if incident["source_contexts"] else "no_source_references_found"
                 )
-            except GitHubAPIError as exc:
-                incident["source_context_status"] = "failed"
+            except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred) as exc:
+                incident["source_context_status"] = (
+                    "deferred_budget" if isinstance(exc, ScanBudgetExceeded) else "failed"
+                )
                 incident["evidence_errors"].append(f"source context at failed commit: {exc}")
         else:
             incident["source_context_status"] = "no_log_excerpts_or_failed_sha"
-    except GitHubAPIError as exc:
+    except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred) as exc:
         incident["comparison_status"] = "failed"
         incident["commit_comparison_status"] = "not_attempted"
+        if getattr(exc, "next_page", None) is not None:
+            incident["previous_successful_run_search"] = {
+                "status": "partial", "next_page": exc.next_page,
+                "pages_collected": getattr(exc, "pages_collected", None), "reason": str(exc),
+            }
+        else:
+            incident["previous_successful_run_search"] = {"status": "failed", "reason": str(exc)}
         incident["evidence_errors"].append(f"previous successful run comparison: {exc}")
 
-    if not incident.get("previous_successful_run"):
+    if (incident.get("previous_successful_run_search") or {}).get("status") == "complete_no_match":
         incident["regression_attribution_status"] = "insufficient_history_no_prior_successful_run"
         incident["regression_file_candidates"] = {
             "status": "insufficient_history", "ranked_candidates": [],
             "unranked_changed_files": [], "causality_established": False,
         }
-    elif not isinstance(incident.get("commit_comparison"), dict):
+    elif not incident.get("previous_successful_run") or not isinstance(incident.get("commit_comparison"), dict):
         incident["regression_attribution_status"] = "unavailable_commit_comparison"
         incident["regression_file_candidates"] = {
             "status": "comparison_unavailable", "ranked_candidates": [],
@@ -736,15 +889,35 @@ def collection(path: str, token: str, params: dict[str, Any] | None = None) -> l
     query.setdefault("per_page", PAGE_SIZE)
     items: list[dict[str, Any]] = []
     page = 1
-    while True:
-        query["page"] = page
-        payload = request_json(path, token, query)
+    budget = current_budget()
+    max_pages = budget.max_pages if budget is not None else 100
+    while page <= max_pages:
+        try:
+            if budget is not None:
+                budget.consume_page()
+            query["page"] = page
+            payload = request_json(path, token, query)
+        except (ScanBudgetExceeded, GitHubAPIError) as exc:
+            exc.partial_items = items
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            raise
         if not isinstance(payload, list) or any(not isinstance(item, dict) for item in payload):
-            raise GitHubAPIError(f"Expected an array of objects ({path}, page {page})")
+            exc = GitHubAPIError(f"Expected an array of objects ({path}, page {page})")
+            exc.partial_items = items
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            raise exc
         items.extend(payload)
         if len(payload) < PAGE_SIZE:
             return items
         page += 1
+    if budget is not None:
+        budget.exhausted_reason = budget.exhausted_reason or "pages"
+    raise ScanBudgetExceeded(
+        f"pagination page budget reached for {path}",
+        resource="pages", partial_items=items, next_page=page, pages_collected=page - 1,
+    )
 
 
 def discover_repositories(owner: str, token: str) -> tuple[list[dict[str, Any]], str]:
@@ -782,7 +955,9 @@ def select_repositories(
     repositories: list[dict[str, Any]] = []
     errors: list[str] = []
     seen: set[str] = set()
-    for raw_name in selected:
+    budget = current_budget()
+    max_selections = budget.max_repositories if budget is not None else 100
+    for index, raw_name in enumerate(selected):
         name = raw_name.strip()
         if not name:
             continue
@@ -796,9 +971,18 @@ def select_repositories(
             continue
         if full_name.casefold() in seen:
             continue
+        if len(seen) >= max_selections:
+            remaining = len(selected) - index
+            errors.append(
+                f"Repository selection reached the configured limit; {remaining} remaining selection(s) were deferred."
+            )
+            break
         seen.add(full_name.casefold())
         try:
             repo = request_json(f"/repos/{full_name}", token)
+        except ScanBudgetExceeded:
+            errors.append("Repository selection was incomplete because the scan budget was exhausted.")
+            break
         except GitHubAPIError:
             # A 404 may mean a private repository hidden from this token. Do not
             # echo the selected name or API path into a public workflow report.
@@ -823,14 +1007,29 @@ def fetch_workflow_runs(full_name: str, token: str, since: datetime) -> tuple[li
     runs: list[dict[str, Any]] = []
     warnings: list[str] = []
     total_count: int | None = None
-    max_pages = 100
+    budget = current_budget()
+    max_pages = budget.max_pages if budget is not None else 100
     for page in range(1, max_pages + 1):
-        payload = request_json(
-            f"/repos/{full_name}/actions/runs", token,
-            {"per_page": PAGE_SIZE, "page": page},
-        )
+        try:
+            if budget is not None:
+                budget.consume_page()
+            payload = request_json(
+                f"/repos/{full_name}/actions/runs", token,
+                {"per_page": PAGE_SIZE, "page": page},
+            )
+        except (ScanBudgetExceeded, GitHubAPIError) as exc:
+            warnings.append(f"workflow run coverage incomplete at page {page}: {exc}")
+            exc.partial_items = runs
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            break
         if not isinstance(payload, dict) or not isinstance(payload.get("workflow_runs"), list):
-            raise GitHubAPIError("workflow runs response is missing workflow_runs array")
+            exc = GitHubAPIError("workflow runs response is missing workflow_runs array")
+            warnings.append(f"workflow run coverage incomplete at page {page}: {exc}")
+            exc.partial_items = runs
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            break
         if total_count is None and isinstance(payload.get("total_count"), int):
             total_count = payload["total_count"]
         page_runs = [item for item in payload["workflow_runs"] if isinstance(item, dict)]
@@ -841,6 +1040,8 @@ def fetch_workflow_runs(full_name: str, token: str, since: datetime) -> tuple[li
         if oldest < since:
             break
     else:
+        if budget is not None:
+            budget.exhausted_reason = budget.exhausted_reason or "pages"
         warnings.append(f"workflow run pagination reached the {max_pages}-page safety limit")
     if total_count is not None and total_count > len(runs) and not warnings:
         oldest = min((parse_time(item.get("updated_at"), utc_now()) for item in runs), default=utc_now())
@@ -921,6 +1122,7 @@ def scan_repository(
     errors: list[str] = []
     warnings: list[str] = []
     complete = True
+    budget = current_budget()
     now = utc_now()
     previous = parse_time(repo_state.get("last_successful_scan"), now - timedelta(hours=lookback_hours))
     since = (previous - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
@@ -931,11 +1133,35 @@ def scan_repository(
 
     def attempt(label: str, operation):
         nonlocal complete
+        budget = current_budget()
+        if budget is not None and budget.exhausted:
+            complete = False
+            warnings.append(
+                f"{label}: skipped because the global {budget.exhausted_reason or 'elapsed_time'} budget was exhausted"
+            )
+            return None
         try:
             return operation()
-        except (GitHubAPIError, OSError, ValueError) as exc:
+        except ScanBudgetExceeded as exc:
             complete = False
             errors.append(f"{label}: {exc}")
+            if exc.partial_items is not None:
+                warnings.append(
+                    f"{label}: partial coverage; {len(exc.partial_items)} item(s) collected, "
+                    f"next page {exc.next_page or 'unknown'} deferred"
+                )
+                return exc.partial_items
+            return None
+        except (GitHubAPIError, RateLimitDeferred, OSError, ValueError) as exc:
+            complete = False
+            errors.append(f"{label}: {exc}")
+            partial_items = getattr(exc, "partial_items", None)
+            if partial_items is not None:
+                warnings.append(
+                    f"{label}: partial coverage; {len(partial_items)} item(s) collected, "
+                    f"next page {getattr(exc, 'next_page', None) or 'unknown'} deferred"
+                )
+                return partial_items
             return None
 
     issue_items = attempt(
@@ -1013,8 +1239,11 @@ def scan_repository(
     try:
         runs, run_warnings = fetch_workflow_runs(full_name, token, previous)
         warnings.extend(run_warnings)
-    except GitHubAPIError as exc:
+        if run_warnings:
+            complete = False
+    except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred) as exc:
         if "HTTP 403" in str(exc) or "HTTP 404" in str(exc):
+            complete = False
             warnings.append(f"workflow runs are not accessible with this token: {exc}")
             runs = []
         else:
@@ -1039,6 +1268,13 @@ def scan_repository(
                 "incident": incident,
             },
         )
+        if budget is not None and budget.exhausted:
+            complete = False
+            warnings.append(
+                f"remaining workflow failure details deferred because the global "
+                f"{budget.exhausted_reason or 'elapsed_time'} budget was exhausted"
+            )
+            break
 
     if complete:
         repo_state["last_successful_scan"] = now.isoformat()
@@ -1055,14 +1291,22 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Owner: `{report['owner']}`",
         f"- Generated: `{report['generated_at']}`",
         f"- Repositories discovered: {report['repository_count']}",
+        f"- Repositories scanned: {report.get('scanned_repository_count', report['repository_count'])}",
+        f"- Scan status: {report.get('scan_status', 'unknown')}",
         f"- New events: {len(report['events'])}",
         f"- Repository discovery scope: `{report['discovery_scope']}`",
         f"- Repositories with incomplete scans: {len(report['errors'])}",
-        f"- Collection warnings: {len(report['warnings'])}", "",
+        f"- Collection warnings: {len(report['warnings'])}",
+        f"- Budget used: {json.dumps((report.get('budget') or {}).get('used', {}), sort_keys=True)}", "",
     ]
+    scanned_repositories = report.get("scanned_repositories", report["repositories"])
     lines.extend(["## Repositories scanned", ""])
-    lines.extend(f"- `{name}`" for name in report["repositories"])
+    lines.extend(f"- `{name}`" for name in scanned_repositories)
     lines.append("")
+    if report.get("deferred_repositories"):
+        lines.extend(["## Deferred repositories", ""])
+        lines.extend(f"- `{name}`" for name in report["deferred_repositories"])
+        lines.append("")
     if report["events"]:
         lines.extend(["## New activity", ""])
         for event in report["events"]:
@@ -1084,12 +1328,19 @@ def render_markdown(report: dict[str, Any]) -> str:
                               f"- Log collection: {incident.get('logs_status', 'unknown')}",
                               f"- Log excerpts: {len(incident.get('log_excerpts', []))}",
                               f"- Previous successful run: {(incident.get('previous_successful_run') or {}).get('url') or 'not found'}",
+                              f"- Previous-success search: {(incident.get('previous_successful_run_search') or {}).get('status', 'unknown')}",
+                              f"- Jobs pagination next page: {incident.get('jobs_next_page') or 'none'}",
                               f"- Commit diff status: {incident.get('commit_comparison_status', 'not_attempted')}"])
+                previous_search = incident.get("previous_successful_run_search") or {}
+                if previous_search.get("next_page"):
+                    lines.append(f"- Previous-success search next page: {previous_search['next_page']}")
                 commit_comparison = incident.get("commit_comparison")
                 if isinstance(commit_comparison, dict):
                     lines.extend([f"- Commit comparison: {commit_comparison.get('url') or 'URL unavailable'}",
                                   f"- Commits in revision window: {len(commit_comparison.get('commits', []))} ({commit_comparison.get('commits_status', 'unknown')})",
                                   f"- Changed files: {len(commit_comparison.get('files', []))}"])
+                    if commit_comparison.get("next_page"):
+                        lines.append(f"- Commit comparison next page: {commit_comparison['next_page']}")
                     for commit in commit_comparison.get("commits", []):
                         message = commit.get("message", "").splitlines()
                         summary = message[0] if message else "message unavailable"
@@ -1322,6 +1573,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, default=Path("watch-report"))
     parser.add_argument("--lookback-hours", type=int, default=24)
     parser.add_argument("--repositories", help="Comma-separated explicit owner/repository allowlist")
+    parser.add_argument("--max-requests", type=int, default=1200)
+    parser.add_argument("--max-pages", type=int, default=400)
+    parser.add_argument("--max-repositories", type=int, default=50)
+    parser.add_argument("--max-elapsed-seconds", type=float, default=540)
     return parser.parse_args()
 
 
@@ -1335,63 +1590,120 @@ def main() -> int:
         print("Repository watch failed: lookback hours must be between 1 and 168", file=sys.stderr)
         return 1
     try:
-        discovery_errors: list[str] = []
-        if args.repositories:
-            selected = [item for item in args.repositories.split(",") if item.strip()]
-            repositories, discovery_scope, discovery_errors = select_repositories(args.owner, token, selected)
-        else:
-            repositories, discovery_scope = discover_repositories(args.owner, token)
-        if args.state_file.exists():
-            state = json.loads(args.state_file.read_text(encoding="utf-8"))
-        else:
-            state = {"schema_version": "1.0", "repositories": {}}
-        if not isinstance(state, dict) or not isinstance(state.get("repositories", {}), dict):
-            raise ValueError("State file must contain a repositories object")
-        repo_states = state.setdefault("repositories", {})
-        events: list[dict[str, Any]] = []
-        errors: list[dict[str, str]] = []
-        warnings: list[dict[str, str]] = []
-        for repo in repositories:
-            full_name = repo.get("full_name")
-            if not isinstance(full_name, str):
-                continue
-            repo_state = repo_states.setdefault(full_name, {})
-            new_events, repo_errors, repo_warnings, _ = scan_repository(full_name, token, repo_state, args.lookback_hours)
-            events.extend(new_events)
-            errors.extend({"repository": full_name, "message": error} for error in repo_errors)
-            warnings.extend({"repository": full_name, "message": warning} for warning in repo_warnings)
-        events.sort(key=lambda event: event.get("occurred_at") or "")
-        generated_at = utc_now()
-        watcher_run_id = os.environ.get("GITHUB_RUN_ID", "")
-        record_incident_artifact_index(state, events, watcher_run_id, generated_at)
-        state["schema_version"] = "1.1"
-        state["last_scan_at"] = generated_at.isoformat()
-        args.state_file.parent.mkdir(parents=True, exist_ok=True)
-        args.state_file.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        report = {
-            "schema_version": "1.1", "owner": args.owner,
-            "generated_at": generated_at.isoformat(),
-            "watcher_run_id": watcher_run_id or None,
-            "artifact_retention_days": 30,
-            "repository_count": len(repositories),
-            "discovery_scope": discovery_scope,
-            "repositories": sorted(repo["full_name"] for repo in repositories if isinstance(repo.get("full_name"), str)),
-            "discovery_errors": discovery_errors,
-            "events": events, "errors": errors, "warnings": warnings,
-            "alert_deliveries": [],
-        }
-        write_report(report, args.output_dir)
-    except (GitHubAPIError, OSError, ValueError, json.JSONDecodeError) as exc:
+        budget = ScanBudget(
+            max_requests=args.max_requests,
+            max_pages=args.max_pages,
+            max_repositories=args.max_repositories,
+            max_elapsed_seconds=args.max_elapsed_seconds,
+        )
+    except ValueError as exc:
         print(f"Repository watch failed: {exc}", file=sys.stderr)
         return 1
-    print(f"Discovered {len(repositories)} repositories; collected {len(events)} new events")
-    print(f"Repository selection errors: {len(discovery_errors)}")
+
+    try:
+        with use_budget(budget):
+            discovery_errors: list[str] = []
+            discovery_status = "complete"
+            if args.repositories:
+                selected = [item for item in args.repositories.split(",") if item.strip()]
+                repositories, discovery_scope, discovery_errors = select_repositories(
+                    args.owner, token, selected,
+                )
+                if budget.exhausted or discovery_errors:
+                    discovery_status = "partial"
+            else:
+                try:
+                    repositories, discovery_scope = discover_repositories(args.owner, token)
+                except ScanBudgetExceeded as exc:
+                    repositories = exc.partial_items or []
+                    discovery_scope = "public_owner_partial"
+                    discovery_errors.append(str(exc))
+                    discovery_status = "partial"
+
+            if args.state_file.exists():
+                state = json.loads(args.state_file.read_text(encoding="utf-8"))
+            else:
+                state = {"schema_version": "1.0", "repositories": {}}
+            if not isinstance(state, dict) or not isinstance(state.get("repositories", {}), dict):
+                raise ValueError("State file must contain a repositories object")
+            repo_states = state.setdefault("repositories", {})
+            events: list[dict[str, Any]] = []
+            errors: list[dict[str, str]] = []
+            warnings: list[dict[str, str]] = []
+            deferred_repositories: list[str] = []
+            scanned_repositories: list[str] = []
+            for index, repo in enumerate(repositories):
+                full_name = repo.get("full_name")
+                if not isinstance(full_name, str):
+                    continue
+                if budget.exhausted:
+                    deferred_repositories.extend(
+                        item.get("full_name") for item in repositories[index:]
+                        if isinstance(item.get("full_name"), str)
+                    )
+                    break
+                try:
+                    budget.consume_repository()
+                except ScanBudgetExceeded:
+                    deferred_repositories.extend(
+                        item.get("full_name") for item in repositories[index:]
+                        if isinstance(item.get("full_name"), str)
+                    )
+                    break
+                scanned_repositories.append(full_name)
+                repo_state = repo_states.setdefault(full_name, {})
+                new_events, repo_errors, repo_warnings, _ = scan_repository(
+                    full_name, token, repo_state, args.lookback_hours,
+                )
+                events.extend(new_events)
+                errors.extend({"repository": full_name, "message": error} for error in repo_errors)
+                warnings.extend({"repository": full_name, "message": warning} for warning in repo_warnings)
+
+            events.sort(key=lambda event: event.get("occurred_at") or "")
+            generated_at = utc_now()
+            watcher_run_id = os.environ.get("GITHUB_RUN_ID", "")
+            record_incident_artifact_index(state, events, watcher_run_id, generated_at)
+            state["schema_version"] = "1.1"
+            state["last_scan_at"] = generated_at.isoformat()
+            args.state_file.parent.mkdir(parents=True, exist_ok=True)
+            args.state_file.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            report = {
+                "schema_version": "1.2", "owner": args.owner,
+                "generated_at": generated_at.isoformat(),
+                "watcher_run_id": watcher_run_id or None,
+                "artifact_retention_days": 30,
+                "repository_count": len(repositories),
+                "scanned_repository_count": len(scanned_repositories),
+                "scanned_repositories": scanned_repositories,
+                "deferred_repositories": deferred_repositories,
+                "discovery_status": discovery_status,
+                "discovery_scope": discovery_scope,
+                "repositories": sorted(
+                    repo["full_name"] for repo in repositories
+                    if isinstance(repo.get("full_name"), str)
+                ),
+                "discovery_errors": discovery_errors,
+                "events": events, "errors": errors, "warnings": warnings,
+                "budget": budget.snapshot(),
+                "scan_status": (
+                    "partial" if discovery_status != "complete" or discovery_errors or deferred_repositories or errors or warnings or budget.exhausted
+                    else "complete"
+                ),
+                "alert_deliveries": [],
+            }
+            write_report(report, args.output_dir)
+    except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred, OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"Repository watch failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"Discovered {len(repositories)} repositories; scanned {len(scanned_repositories)}; collected {len(events)} new events")
+    print(f"Deferred repositories: {len(deferred_repositories)}")
     print(f"Incomplete repository scans: {len(errors)}")
     print(f"Collection warnings: {len(warnings)}")
+    print(f"Scan status: {report['scan_status']}")
+    print(f"Budget: {json.dumps(report['budget']['used'], sort_keys=True)}")
     print(f"JSON report: {args.output_dir / 'watch-report.json'}")
     print(f"Markdown report: {args.output_dir / 'watch-report.md'}")
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())
