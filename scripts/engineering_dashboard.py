@@ -69,6 +69,15 @@ def safe_github_url(value: Any) -> str | None:
     return value
 
 
+def schema_version_at_least(value: Any, minimum: str) -> bool:
+    try:
+        current = tuple(int(part) for part in str(value).split("."))
+        required = tuple(int(part) for part in minimum.split("."))
+    except ValueError:
+        return False
+    return current >= required
+
+
 def markdown_escape(value: Any) -> str:
     text = str(value if value is not None else "")
     for char in ("\\", chr(96), "*", "_", "{", "}", "[", "]", "<", ">", "(", ")", "#", "+", "-", ".", "!", "|"):
@@ -563,7 +572,11 @@ def extract_typed_findings(
         else "unknown"
     )
     if bundle_count == 0:
-        coverage_status = "unsupported_schema" if unsupported_bundle_count else "no_typed_findings"
+        coverage_status = (
+            "unsupported_schema"
+            if unsupported_bundle_count or not schema_version_at_least(report.get("schema_version"), "1.2")
+            else "no_typed_findings"
+        )
     return findings, {
         "coverage_status": coverage_status,
         "bundle_count": bundle_count,
@@ -700,7 +713,9 @@ def collect_repository(
             "description": repository.get("description"),
         },
         "status": "partial" if any(
-            item["coverage"]["status"] in {"partial", "unavailable", "deferred"}
+            item["coverage"]["status"] in {
+                "partial", "unavailable", "deferred", "not_found", "unsupported_schema", "unknown",
+            } or item["freshness"]["status"] == "stale"
             for item in categories.values()
         ) else "complete",
         "categories": categories,
