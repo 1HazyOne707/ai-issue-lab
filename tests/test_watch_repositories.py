@@ -223,6 +223,49 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertIn("patch excerpt truncated", comparison["files"][0]["patch"])
         self.assertIn("base...head", request.call_args.args[0])
 
+    def test_fetch_commit_comparison_preserves_commit_metadata(self):
+        payload = {
+            "status": "ahead", "html_url": "https://example.test/compare/base...head",
+            "ahead_by": 1, "behind_by": 0, "total_commits": 1,
+            "commits": [{
+                "sha": "abc123", "html_url": "https://example.test/commit/abc123",
+                "commit": {
+                    "message": "Fix worker regression",
+                    "author": {"name": "Contributor", "date": "2026-12-07T09:00:00Z"},
+                    "committer": {"date": "2026-12-07T09:01:00Z"},
+                },
+            }],
+            "files": [{"filename": "src/worker.py", "status": "modified",
+                       "additions": 2, "deletions": 1, "changes": 3}],
+        }
+        with patch.object(watch_repositories, "request_json", return_value=payload):
+            comparison = watch_repositories.fetch_commit_comparison("acme/project", "token", "base", "head")
+        self.assertEqual(comparison["commits_status"], "complete")
+        self.assertEqual(comparison["commits"][0]["sha"], "abc123")
+        self.assertEqual(comparison["commits"][0]["message"], "Fix worker regression")
+        self.assertEqual(comparison["commits"][0]["author_date"], "2026-12-07T09:00:00Z")
+
+    def test_changed_file_candidates_rank_only_exact_failed_log_path_overlaps(self):
+        logs = [{
+            "job": "unit-tests", "step": "pytest",
+            "excerpt": 'File "/home/runner/work/project/project/src/worker.py", line 27, in run\\n'
+                       'File "/home/runner/work/project/project/src/worker.py", line 31, in run\\n',
+        }]
+        changed = [
+            {"filename": "src/other.py"},
+            {"filename": "src/worker.py"},
+            {"filename": "src/unused.py"},
+        ]
+        result = watch_repositories.rank_changed_file_candidates(changed, logs, "acme/project")
+        self.assertEqual(result["status"], "ranked_candidates_available")
+        self.assertEqual([item["filename"] for item in result["ranked_candidates"]], ["src/worker.py"])
+        self.assertEqual(result["ranked_candidates"][0]["matched_reference_count"], 2)
+        self.assertEqual(
+            [item["filename"] for item in result["unranked_changed_files"]],
+            ["src/other.py", "src/unused.py"],
+        )
+        self.assertFalse(result["causality_established"])
+
     def test_extract_source_locations_normalizes_runner_paths_and_rejects_outside_paths(self):
         excerpts = [{
             "job": "tests", "step": "pytest",
@@ -356,6 +399,11 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertEqual(incident["logs_status"], "partial")
         self.assertEqual(len(incident["log_excerpts"]), 1)
         self.assertTrue(any("logs for job lint" in error for error in incident["evidence_errors"]))
+        self.assertEqual(
+            incident["regression_attribution_status"],
+            "insufficient_history_no_prior_successful_run",
+        )
+        self.assertEqual(incident["regression_file_candidates"]["ranked_candidates"], [])
 
     def test_previous_successful_run_matches_same_workflow_and_branch_before_failure(self):
         failed = {"id": 9, "workflow_id": 4, "head_branch": "main", "created_at": "2026-12-07T12:00:00Z"}
