@@ -86,10 +86,6 @@ The deterministic contract analyzer inventories supported configuration sources,
 
 See [the configuration and interface contract](docs/config-contracts.md) for supported formats, CLI usage, provenance, and limitations.
 
-### End-to-End Fixture Environment
-
-A loopback-only fake GitHub API and isolated fixture repositories exercise discovery, issue analysis, CI evidence capture, dashboard aggregation, permission failures, partial pagination, and explicitly authorized mutations without production API calls or real GitHub writes. See docs/end-to-end-test-environment.md.
-
 ### Cross-repository Engineering Dashboard
 
 A manual, read-only dashboard aggregates open issues, open pull requests, recent CI state, and typed findings from watcher artifacts. It requires an explicit public repository allowlist, reports coverage and freshness per category, and distinguishes live API data from cached or stale artifact findings. It does not discover repositories or write to target repositories. See docs/engineering-dashboard.md.
