@@ -585,7 +585,7 @@ def extract_typed_findings(
                     "evidence_links": evidence_links,
                     "limitations": limitations,
                     "validation_status": evaluation.get("status", "not_evaluated"),
-                    "causality_established": bool(evaluation.get("causality_established", False)),
+                    "causality_established": evaluation.get("causality_established") is True,
                     "source_url": safe_github_url(event.get("url")) or safe_github_url(incident.get("run_url")),
                     "artifact_run_url": artifact_run_url,
                     "artifact_name": artifact.get("name"),
