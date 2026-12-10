@@ -215,6 +215,39 @@ class EngineeringDashboardTests(unittest.TestCase):
         self.assertEqual(metadata["coverage_status"], "complete")
         self.assertEqual(metadata["freshness_status"], "stale")
 
+    def test_malformed_individual_finding_downgrades_bundle_coverage(self):
+        report = {
+            "schema_version": "1.2",
+            "scan_status": "complete",
+            "events": [{
+                "repository": "acme/one",
+                "summary": {"incident": {"finding_bundle": {
+                    "schema_version": "1.0",
+                    "evidence": [],
+                    "observations": [{
+                        "finding_id": "bad",
+                        "finding_type": "observation",
+                        "claim": "Malformed reference.",
+                        "confidence": {"level": "low"},
+                        "evidence_refs": ["missing-evidence"],
+                        "limitations": [],
+                    }],
+                    "interpretations": [],
+                    "recommendations": [],
+                    "evaluations": [],
+                }}},
+            }],
+        }
+        findings, metadata = dashboard.extract_typed_findings(
+            report,
+            "acme/one",
+            {"name": "repository-activity-1", "created_at": "2026-12-10T00:00:00Z"},
+            stale_after_hours=24,
+        )
+        self.assertEqual(findings, [])
+        self.assertEqual(metadata["coverage_status"], "invalid_bundle")
+        self.assertEqual(metadata["invalid_finding_count"], 1)
+
     def test_malformed_finding_bundle_is_reported_not_interpreted(self):
         report = {
             "schema_version": "1.2",
