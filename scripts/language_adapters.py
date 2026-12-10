@@ -103,7 +103,8 @@ def _parse_workflow(path: str, text: str) -> dict[str, Any]:
     lines = text.splitlines()
     workflow: dict[str, Any] = {
         "path": path, "name": None, "triggers": [],
-        "jobs": [], "unsupported": [], "parser": "github-actions-yaml-subset-1",
+        "jobs": [], "unsupported": [], "opaque_top_level": {},
+        "parser": "github-actions-yaml-subset-1",
     }
     jobs: list[dict[str, Any]] = []
     current_job: dict[str, Any] | None = None
@@ -156,6 +157,11 @@ def _parse_workflow(path: str, text: str) -> dict[str, Any]:
             if body == "jobs:":
                 in_jobs = True
                 continue
+            top_key = body.split(":", 1)[0].strip()
+            if top_key in {"permissions", "concurrency", "defaults", "env"} and body.endswith(":"):
+                workflow["opaque_top_level"][top_key] = {"line": i, "status": "opaque"}
+            elif top_key not in {"permissions", "concurrency", "defaults", "env"}:
+                workflow["unsupported"].append({"line": i, "construct": f"unsupported_top_level_field:{top_key}"})
             in_jobs = False
             continue
 
@@ -204,8 +210,15 @@ def _parse_workflow(path: str, text: str) -> dict[str, Any]:
                     current_job["name"] = _scalar(value)
                 elif key == "runs-on":
                     current_job["runs_on"] = _scalar(value)
-                elif key in {"if", "timeout-minutes", "continue-on-error", "strategy"}:
+                elif key in {"if", "timeout-minutes", "continue-on-error"}:
                     current_job[key.replace("-", "_")] = _scalar(value)
+                elif key in {"permissions", "env", "defaults", "container", "services", "environment", "concurrency", "strategy"}:
+                    current_job["opaque_fields"][key] = {"line": i, "status": "opaque"}
+                else:
+                    workflow["unsupported"].append({"line": i, "construct": f"unsupported_job_field:{key}"})
+            continue
+
+        if not in_steps and not needs_pending and current_job["opaque_fields"] and indent >= 6:
             continue
 
         if needs_pending and indent == 6 and body.startswith("- "):
@@ -244,6 +257,8 @@ def _parse_workflow(path: str, text: str) -> dict[str, Any]:
             continue
 
         if in_steps and current_step is not None and indent >= 8:
+            if indent >= 10 and current_step["opaque_fields"]:
+                continue
             parsed = _field(body)
             if not parsed:
                 # Nested with/env maps are intentionally opaque, not misparsed as steps.
