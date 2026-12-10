@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import sys
 import json
 from collections import defaultdict, deque
 from pathlib import Path
@@ -194,12 +195,11 @@ def build_module_graph(
         elif len(candidates) > 1:
             resolution = "ambiguous"
             classification = "repository_local_ambiguous"
-            ambiguous_count += 1
         else:
             root_name = target_name.split(".")[0] if target_name else ""
             if root_name in third_party:
                 resolution, classification = "external", "third_party"
-            elif root_name in getattr(__import__("sys"), "stdlib_module_names", set()):
+            elif root_name in sys.stdlib_module_names:
                 resolution, classification = "external", "standard_library"
             elif record.get("kind") == "star" and raw_target in by_name:
                 # Star export expansion is intentionally not inferred.
@@ -312,7 +312,8 @@ def compare_module_graphs(before: dict[str, Any], after: dict[str, Any]) -> dict
     removed = sorted(before_edges - after_edges)
     added = sorted(after_edges - before_edges)
     changed_targets = {item[1] for item in removed + added if item[1]}
-    impact: set[str] = {item[0] for item in removed + added if item[0]}
+    changed_sources = {item[0] for item in removed + added if item[0]}
+    impact: set[str] = set(changed_sources)
 
     for graph in (before, after):
         node_by_id = {node["id"]: node for node in graph.get("nodes", [])}
@@ -322,7 +323,7 @@ def compare_module_graphs(before: dict[str, Any], after: dict[str, Any]) -> dict
                 reverse[edge["target"]].add(edge["source"])
         target_ids = {
             node["id"] for node in graph.get("nodes", [])
-            if node.get("name") in changed_targets
+            if node.get("name") in (changed_targets | changed_sources)
         }
         pending = list(sorted(target_ids))
         seen = set(pending)
