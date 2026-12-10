@@ -6,6 +6,7 @@ Static call links are candidates, not proof of runtime dispatch.
 from __future__ import annotations
 
 import ast
+import copy
 import argparse
 import hashlib
 import json
@@ -78,18 +79,24 @@ class _FileVisitor(ast.NodeVisitor):
         end_line = int(getattr(node, "end_lineno", line) or line)
         qualified = ".".join([scope[1] for scope in self.scopes] + [name])
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            signature = f"{name}({ast.unparse(node.args)})"
+            signature_shape = f"({ast.unparse(node.args)})"
             if node.returns is not None:
-                signature += f" -> {ast.unparse(node.returns)}"
+                signature_shape += f" -> {ast.unparse(node.returns)}"
+            signature = f"{name}{signature_shape}"
         elif isinstance(node, ast.ClassDef):
             bases = ", ".join(ast.unparse(base) for base in node.bases)
-            signature = f"class {name}({bases})" if bases else f"class {name}"
+            signature_shape = f"({bases})" if bases else "()"
+            signature = f"class {name}{signature_shape}"
         else:
+            signature_shape = kind
             signature = name
+        normalized = copy.deepcopy(node)
+        if hasattr(normalized, "name"):
+            normalized.name = "<symbol>"
         definition_fingerprint = hashlib.sha256(
-            ast.dump(node, include_attributes=False).encode("utf-8")
+            ast.dump(normalized, include_attributes=False).encode("utf-8")
         ).hexdigest()
-        signature_fingerprint = hashlib.sha256(signature.encode("utf-8")).hexdigest()
+        signature_fingerprint = hashlib.sha256(signature_shape.encode("utf-8")).hexdigest()
         record = {
             "id": _stable_id(self.path, qualified, kind, line),
             "module": self.module,
