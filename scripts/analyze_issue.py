@@ -203,7 +203,7 @@ def build_report(
         )
 
     return {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "source": {
             "owner": owner,
