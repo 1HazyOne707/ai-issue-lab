@@ -9,7 +9,7 @@ The watcher and Issue Analyzer use a shared, run-scoped budget and retry policy.
 | Repository Watcher | 1,200 | 400 | 50 | 540 seconds |
 | Issue Analyzer | 200 | 50 | 1 | 240 seconds |
 
-The values are configurable through workflow-dispatch inputs and command-line flags. Every HTTP attempt counts against the request budget, including retries. Page limits are global to the run, not independently reset for each endpoint.
+The values are configurable through workflow-dispatch inputs and command-line flags. Every HTTP attempt counts against the request budget, including retries. Page limits are global to the run, not independently reset for each endpoint. The watcher applies the same page budget to repository issue/comment collections, Actions run/job history, prior-success lookup, commit comparison, and test-candidate discovery.
 
 ## Rate-limit handling
 
