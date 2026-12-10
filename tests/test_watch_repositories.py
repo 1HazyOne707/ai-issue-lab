@@ -265,6 +265,33 @@ class RepositoryWatcherTests(unittest.TestCase):
             ["src/other.py", "src/unused.py"],
         )
         self.assertFalse(result["causality_established"])
+        bundle = result["finding_bundle"]
+        self.assertEqual(len(bundle["evidence"]), 2)
+        self.assertEqual(len(bundle["observations"]), 2)
+        self.assertEqual(len(bundle["interpretations"]), 1)
+        self.assertEqual(bundle["recommendations"], [])
+        self.assertEqual({item["status"] for item in bundle["evaluations"]}, {"supported"})
+        self.assertEqual(
+            bundle["evidence"][0]["provenance"],
+            "github_actions_failed_job_log_excerpt",
+        )
+        self.assertEqual(bundle["evidence"][0]["source"]["repository"], "acme/project")
+        self.assertIn("evidence_refs", bundle["interpretations"][0])
+
+    def test_truncated_log_reference_is_preserved_as_qualified_evidence(self):
+        logs = [{
+            "job": "unit-tests", "step": "pytest", "status": "truncated",
+            "excerpt": 'File "/home/runner/work/project/project/src/worker.py", line 27, in run',
+        }]
+        result = watch_repositories.rank_changed_file_candidates(
+            [{"filename": "src/worker.py"}], logs, "acme/project",
+        )
+        self.assertEqual(result["status"], "ranked_candidates_available")
+        self.assertEqual(result["finding_bundle"]["evidence"][0]["status"], "truncated")
+        self.assertEqual(
+            {item["status"] for item in result["finding_bundle"]["evaluations"]},
+            {"qualified"},
+        )
 
     def test_extract_source_locations_normalizes_runner_paths_and_rejects_outside_paths(self):
         excerpts = [{
