@@ -122,6 +122,20 @@ class GitHubAPIBudgetTests(unittest.TestCase):
         self.assertEqual(raised.exception.resource, "rate_limit_wait")
         self.assertEqual(raised.exception.retry_after_seconds, 0.0)
 
+    def test_exhausted_rate_limit_retries_mark_active_scan_incomplete(self):
+        error = HTTPError(
+            "https://api.github.com/test", 429, "Too Many Requests",
+            {"Retry-After": "0"}, io.BytesIO(b'{"message":"rate limited"}'),
+        )
+        budget = ScanBudget(max_requests=10, max_pages=10, max_repositories=1, max_elapsed_seconds=30)
+        with use_budget(budget), patch("scripts.github_api.time.sleep"):
+            with self.assertRaises(RateLimitDeferred):
+                read_response_with_rate_limit_retry(
+                    object(), timeout=10, opener=lambda request, timeout: (_ for _ in ()).throw(error),
+                )
+        self.assertEqual(budget.exhausted_reason, "rate_limit_retries_exhausted")
+        self.assertTrue(budget.exhausted)
+
     def test_rate_limit_retry_attempts_count_against_request_budget(self):
         error = HTTPError(
             "https://api.github.com/test", 429, "Too Many Requests",
