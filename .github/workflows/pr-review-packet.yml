@@ -25,6 +25,8 @@ on:
       - 'README.md'
       - 'scripts/repository_index.py'
       - 'scripts/module_graph.py'
+      - 'scripts/control_flow.py'
+      - 'tests/test_control_flow.py'
       - 'tests/test_module_graph.py'
       - 'tests/test_repository_index.py'
       - '.github/workflows/repository-index.yml'

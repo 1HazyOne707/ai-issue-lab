@@ -56,6 +56,12 @@ The module graph consumes that versioned index and records repository-local modu
 
 See [the module graph contract](docs/module-graph.md) for the schema, CLI examples, and supported/unsupported cases. This is static evidence, not runtime dependency proof.
 
+### Python control-flow analysis
+
+The deterministic control-flow skill builds per-function AST graphs from the repository index and the matching source revision. It represents branches, loops, returns, raises, exception handlers, `else` and `finally` paths, and source locations. Potential exception edges are explicitly marked as possibilities, not runtime proof. Nested functions receive separate graphs; unsupported constructs and partial source coverage remain visible.
+
+See [the control-flow contract](docs/control-flow.md) for invocation, supported constructs, and limitations. This analysis does not execute target code or claim runtime reachability.
+
 ### CI source investigation
 
 For a failed Actions run, the watcher now attempts to:
