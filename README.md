@@ -86,6 +86,10 @@ The deterministic contract analyzer inventories supported configuration sources,
 
 See [the configuration and interface contract](docs/config-contracts.md) for supported formats, CLI usage, provenance, and limitations.
 
+### Evidence provenance and typed findings
+
+The versioned evidence-record model (docs/evidence-records.md) gives source references stable IDs, provenance, collection timestamps, explicit evidence status, and typed findings. The Repository Watcher keeps direct observations separate from derived interpretations and recommendations. Confidence is ordinal with an explicit basis, not a probability. Stale, conflicting, truncated, and unavailable evidence remains visible; unsupported verified outcomes are rejected.
+
 ### CI source investigation
 
 For a failed Actions run, the watcher now attempts to:
