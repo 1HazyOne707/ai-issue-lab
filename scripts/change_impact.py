@@ -260,6 +260,21 @@ def build_change_impact(
     if before_revision == after_revision:
         raise ValueError("before_revision and after_revision must differ")
 
+    input_provenance = {}
+    for label, index, expected_revision in (
+        ("before", before_index, before_revision),
+        ("after", after_index, after_revision),
+    ):
+        metadata = index.get("repository", {})
+        if metadata.get("id") and metadata["id"] != repository_id:
+            raise ValueError(f"{label} index repository identity mismatch")
+        if metadata.get("revision") and metadata["revision"] != expected_revision:
+            raise ValueError(f"{label} index revision mismatch")
+        input_provenance[label] = {
+            "repository_id": "verified" if metadata.get("id") else "missing",
+            "revision": "verified" if metadata.get("revision") else "missing",
+        }
+
     for graph, revision in ((before_module_graph, before_revision), (after_module_graph, after_revision)):
         if graph is not None:
             if graph.get("repository", {}).get("id") != repository_id:
@@ -359,6 +374,8 @@ def build_change_impact(
     unknown_impact = []
     if missing_fingerprints:
         unknown_impact.append({"reason": "symbol_fingerprints_unavailable", "scope": "symbol_content"})
+    if any(value != "verified" for record in input_provenance.values() for value in record.values()):
+        unknown_impact.append({"reason": "index_revision_provenance_missing", "scope": "input_identity"})
     if unresolved_count:
         unknown_impact.append({"reason": "unresolved_dependencies", "count": unresolved_count, "scope": "repository"})
     if ambiguous_count:
@@ -379,6 +396,7 @@ def build_change_impact(
             "before": before_index["schema_version"],
             "after": after_index["schema_version"],
         },
+        "input_provenance": input_provenance,
         "symbol_changes": symbol_changes,
         "import_changes": import_changes,
         "file_changes": file_changes,
@@ -403,6 +421,7 @@ def build_change_impact(
             "before_ambiguous_dependencies": before_ambiguous,
             "after_ambiguous_dependencies": after_ambiguous,
             "test_relationships_used": test_relationships is not None,
+            "input_provenance": input_provenance,
             "impact_is_candidate_not_proof": True,
         },
     }
