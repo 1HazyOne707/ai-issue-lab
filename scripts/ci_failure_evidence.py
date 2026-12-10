@@ -150,12 +150,23 @@ def validate_target(owner: str, repo: str, run_id: int) -> None:
 
 def redact_text(text: str, configured_secrets: list[str] | None = None) -> str:
     result = text
-    secrets = sorted({item for item in (configured_secrets or []) if isinstance(item, str) and len(item) >= 4}, key=len, reverse=True)
+    secrets = sorted({item for item in (configured_secrets or []) if isinstance(item, str) and item}, key=len, reverse=True)
     for secret in secrets:
         result = result.replace(secret, "***REDACTED_CONFIGURED_SECRET***")
     for pattern, replacement in TOKEN_PATTERNS:
         result = pattern.sub(replacement, result)
     return result
+
+
+def redact_value(value: Any, configured_secrets: list[str] | None = None) -> Any:
+    """Redact all string leaves, including API metadata as well as log text."""
+    if isinstance(value, str):
+        return redact_text(value, configured_secrets)
+    if isinstance(value, list):
+        return [redact_value(item, configured_secrets) for item in value]
+    if isinstance(value, dict):
+        return {key: redact_value(item, configured_secrets) for key, item in value.items()}
+    return value
 
 
 def relevant_excerpt(text: str, max_bytes: int = DEFAULT_MAX_EXCERPT_BYTES) -> dict[str, Any]:
@@ -343,6 +354,7 @@ def collect_failure_packet(
             "no_workflow_code_executed": True,
         },
     }
+    packet = redact_value(packet, configured_secrets)
     rendered = json.dumps(packet, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     packet_bytes = len(rendered.encode("utf-8"))
     packet["completeness"]["report_bytes"] = packet_bytes
