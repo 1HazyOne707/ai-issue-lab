@@ -96,9 +96,17 @@ def fetch_comments(owner: str, repo: str, issue_number: int, token: str) -> list
             exc.pages_collected = page - 1
             raise
         if not isinstance(page_items, list):
-            raise GitHubAPIError(f"Comments page {page} was not a JSON array")
+            exc = GitHubAPIError(f"Comments page {page} was not a JSON array")
+            exc.partial_items = comments
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            raise exc
         if any(not isinstance(item, dict) for item in page_items):
-            raise GitHubAPIError(f"Comments page {page} contains an invalid item")
+            exc = GitHubAPIError(f"Comments page {page} contains an invalid item")
+            exc.partial_items = comments
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            raise exc
         comments.extend(page_items)
         if len(page_items) < PAGE_SIZE:
             return comments
