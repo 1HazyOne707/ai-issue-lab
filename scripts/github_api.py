@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import contextvars
+import io
+import json
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
+from urllib.error import HTTPError
 
 
 DEFAULT_MAX_RATE_LIMIT_RETRIES = 2
@@ -208,3 +211,61 @@ def rate_limit_delay_seconds(
     if secondary or status_code == 429 or primary:
         return 60.0
     return None
+
+
+class RateLimitDeferred(RuntimeError):
+    """GitHub rate-limit retry could not be completed within configured bounds."""
+
+    def __init__(self, message: str, *, retry_after_seconds: float, status_code: int) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
+        self.status_code = status_code
+
+
+def read_response_with_rate_limit_retry(
+    request: Any,
+    *,
+    timeout: float,
+    opener: Callable[..., Any],
+) -> bytes:
+    """Read a GET response, retrying only recognized GitHub primary/secondary limits."""
+    budget = current_budget()
+    for attempt in range(DEFAULT_MAX_RATE_LIMIT_RETRIES + 1):
+        if budget is not None:
+            budget.consume_request()
+        try:
+            with opener(request, timeout=timeout) as response:
+                payload = response.read()
+                if budget is not None:
+                    budget._check_time()
+                return payload
+        except HTTPError as exc:
+            body = exc.read()
+            try:
+                decoded = json.loads(body.decode("utf-8"))
+                message = decoded.get("message", "unknown API error") if isinstance(decoded, dict) else "unknown API error"
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                message = "unreadable API error response"
+            headers = getattr(exc, "headers", None) or getattr(exc, "hdrs", None)
+            delay = rate_limit_delay_seconds(exc.code, headers, str(message))
+            if delay is None:
+                raise HTTPError(exc.url, exc.code, exc.msg, headers, io.BytesIO(body)) from exc
+            if attempt >= DEFAULT_MAX_RATE_LIMIT_RETRIES:
+                raise RateLimitDeferred(
+                    f"GitHub rate limit retries exhausted after {attempt} retry attempt(s); "
+                    f"retry after approximately {delay:.1f} seconds",
+                    retry_after_seconds=delay,
+                    status_code=exc.code,
+                ) from exc
+            if budget is not None:
+                budget.wait_for_rate_limit(delay)
+            else:
+                if delay > DEFAULT_UNBUDGETED_RATE_LIMIT_WAIT_SECONDS:
+                    raise RateLimitDeferred(
+                        f"GitHub rate-limit retry deferred for {delay:.1f} seconds "
+                        f"(unbudgeted wait limit {DEFAULT_UNBUDGETED_RATE_LIMIT_WAIT_SECONDS:.1f} seconds)",
+                        retry_after_seconds=delay,
+                        status_code=exc.code,
+                    ) from exc
+                time.sleep(delay)
+    raise RuntimeError("unreachable rate-limit retry state")
