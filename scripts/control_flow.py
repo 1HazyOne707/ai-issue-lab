@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = "1.1"
-SUPPORTED_INDEX_SCHEMAS = {"1.0", "1.1"}
+SUPPORTED_INDEX_SCHEMAS = {"1.0", "1.1", "1.2"}
 FUNCTION_KINDS = {"function", "async_function"}
 SIMPLE_STATEMENT_TYPES = (
     ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete,
