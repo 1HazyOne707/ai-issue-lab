@@ -90,7 +90,7 @@ def fetch_comments(owner: str, repo: str, issue_number: int, token: str) -> list
                 f"/issues/{issue_number}/comments?per_page={PAGE_SIZE}&page={page}"
             )
             page_items = request_json(url, token)
-        except ScanBudgetExceeded as exc:
+        except (ScanBudgetExceeded, GitHubAPIError) as exc:
             exc.partial_items = comments
             exc.next_page = page
             exc.pages_collected = page - 1
@@ -266,7 +266,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Comments collected: {(report.get('collection') or {}).get('comments_collected', analysis['activity']['comment_count'])}",
         f"- Comment pages collected: {(report.get('collection') or {}).get('comments_pages_collected', 'unknown')}",
         f"- Next page: {(report.get('collection') or {}).get('next_page', 'none')}",
-        f"- Deferred reason: {(report.get('collection') or {}).get('deferred_reason', 'none')}",
+        f"- Incomplete reason: {(report.get('collection') or {}).get('incomplete_reason', (report.get('collection') or {}).get('deferred_reason', 'none'))}",
         f"- Budget: {(report.get('collection') or {}).get('budget', {}).get('used', {})}",
         "",
         "## Evidence-based summary",
@@ -360,14 +360,14 @@ def main() -> int:
                     "comments_pages_collected": budget.pages,
                     "budget": budget.snapshot(),
                 }
-            except ScanBudgetExceeded as exc:
-                comments = exc.partial_items or []
+            except (ScanBudgetExceeded, GitHubAPIError) as exc:
+                comments = getattr(exc, "partial_items", None) or []
                 collection_status = {
-                    "status": "partial",
+                    "status": "partial" if comments or isinstance(exc, ScanBudgetExceeded) else "unavailable",
                     "comments_collected": len(comments),
-                    "comments_pages_collected": exc.pages_collected or 0,
-                    "next_page": exc.next_page,
-                    "deferred_reason": str(exc),
+                    "comments_pages_collected": getattr(exc, "pages_collected", None) or 0,
+                    "next_page": getattr(exc, "next_page", None),
+                    "incomplete_reason": str(exc),
                     "budget": budget.snapshot(),
                 }
             report = build_report(
