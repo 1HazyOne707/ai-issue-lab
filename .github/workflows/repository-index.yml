@@ -26,4 +26,4 @@ jobs:
         with:
           python-version: '3.12'
       - name: Run repository index behavioral tests
-        run: python -m unittest discover -s tests -p 'test_repository_index.py' -v
+        run: python -m unittest discover -s tests -v
