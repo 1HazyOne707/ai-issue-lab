@@ -48,6 +48,14 @@ For cross-repository Actions-run visibility, add a fine-grained repository secre
 
 The initial watcher publishes reports and workflow summaries; it does not yet send direct messages or modify issues, pull requests, labels, or repository settings.
 
+### Python repository index and dependency graph
+
+The deterministic Python repository index parses source with the standard-library AST and never imports or executes target modules. It records modules, definitions, imports, static call candidates, source locations, unresolved/ambiguous outcomes, and partial-coverage/resource-limit metadata.
+
+The module graph consumes that versioned index and records repository-local module/package dependencies, standard-library and explicitly identified third-party imports, unresolved/ambiguous edges, namespace packages, dependency cycles, and direct/transitive dependency and reverse-dependency sets. It can compare graph snapshots from two revisions and report candidate impact modules. Repository identity and revision are explicit inputs; unknown imports and unsupported patterns remain visible as incomplete coverage.
+
+See [the module graph contract](docs/module-graph.md) for the schema, CLI examples, and supported/unsupported cases. This is static evidence, not runtime dependency proof.
+
 ### CI source investigation
 
 For a failed Actions run, the watcher now attempts to:
