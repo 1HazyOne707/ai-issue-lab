@@ -542,7 +542,7 @@ def analyze_contracts(
         elif read["source"] == "environment":
             matches.extend(
                 record for (path, key), record in file_definitions.items()
-                if Path(path).name == ".env" or Path(path).name.startswith(".env.") if key == read["key"] else False
+                if (Path(path).name == ".env" or Path(path).name.startswith(".env.")) and key == read["key"]
             )
         elif read["source"] == "configparser" and read.get("variable"):
             config_path = next((visitor.config_variables.get(read["variable"]) for visitor in source_contracts if read["variable"] in visitor.config_variables), None)
