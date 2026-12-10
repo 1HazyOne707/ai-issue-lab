@@ -97,6 +97,36 @@ class EngineeringDashboardTests(unittest.TestCase):
         self.assertEqual(result["scope"], "latest_20_workflow_runs")
         self.assertEqual(result["total_count_reported"], 240)
 
+    def test_artifact_download_rejects_declared_oversized_archive_before_reading(self):
+        class FakeResponse:
+            headers = {"Content-Length": "100"}
+            def __enter__(self):
+                return self
+            def __exit__(self, *_args):
+                return False
+            def read(self, _size):
+                raise AssertionError("oversized response must not be read")
+
+        with patch.object(dashboard, "open_response_with_rate_limit_retry", return_value=FakeResponse()):
+            with self.assertRaises(dashboard.GitHubAPIError):
+                dashboard.request_bytes("/repos/acme/one/actions/artifacts/1/zip", "token", 10)
+
+    def test_artifact_download_enforces_streamed_size_without_content_length(self):
+        class FakeResponse:
+            headers = {}
+            def __init__(self):
+                self.chunks = iter([b"123456", b"789"])
+            def __enter__(self):
+                return self
+            def __exit__(self, *_args):
+                return False
+            def read(self, _size):
+                return next(self.chunks, b"")
+
+        with patch.object(dashboard, "open_response_with_rate_limit_retry", return_value=FakeResponse()):
+            with self.assertRaises(dashboard.GitHubAPIError):
+                dashboard.request_bytes("/repos/acme/one/actions/artifacts/1/zip", "token", 8)
+
     def test_watcher_artifact_zip_is_read_without_extracting_to_disk(self):
         buffer = BytesIO()
         with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
