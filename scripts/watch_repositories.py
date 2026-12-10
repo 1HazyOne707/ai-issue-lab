@@ -670,7 +670,7 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
         incident["logs_status"] = "retrieved" if available_logs and not truncated_logs and not logs_failed else (
             "partial" if available_logs else "truncated" if truncated_logs else "unavailable"
         )
-    except (GitHubAPIError, ValueError, TypeError) as exc:
+    except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred, ValueError, TypeError) as exc:
         incident["jobs_status"] = "failed"
         incident["logs_status"] = "not_attempted"
         incident["evidence_errors"].append(f"failed job details: {exc}")
@@ -689,7 +689,7 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
                     full_name, token, str(previous["head_sha"]), str(incident["head_sha"]),
                 )
                 incident["commit_comparison_status"] = incident["commit_comparison"]["files_status"]
-            except GitHubAPIError as exc:
+            except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred) as exc:
                 incident["commit_comparison_status"] = "failed"
                 incident["evidence_errors"].append(f"commit diff since previous success: {exc}")
         else:
@@ -714,12 +714,12 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
                 incident["source_context_status"] = (
                     "retrieved" if incident["source_contexts"] else "no_source_references_found"
                 )
-            except GitHubAPIError as exc:
+            except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred) as exc:
                 incident["source_context_status"] = "failed"
                 incident["evidence_errors"].append(f"source context at failed commit: {exc}")
         else:
             incident["source_context_status"] = "no_log_excerpts_or_failed_sha"
-    except GitHubAPIError as exc:
+    except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred) as exc:
         incident["comparison_status"] = "failed"
         incident["commit_comparison_status"] = "not_attempted"
         incident["evidence_errors"].append(f"previous successful run comparison: {exc}")
@@ -976,9 +976,26 @@ def scan_repository(
 
     def attempt(label: str, operation):
         nonlocal complete
+        budget = current_budget()
+        if budget is not None and budget.exhausted:
+            complete = False
+            warnings.append(
+                f"{label}: skipped because the global {budget.exhausted_reason or 'elapsed_time'} budget was exhausted"
+            )
+            return None
         try:
             return operation()
-        except (GitHubAPIError, OSError, ValueError) as exc:
+        except ScanBudgetExceeded as exc:
+            complete = False
+            errors.append(f"{label}: {exc}")
+            if exc.partial_items is not None:
+                warnings.append(
+                    f"{label}: partial coverage; {len(exc.partial_items)} item(s) collected, "
+                    f"next page {exc.next_page or 'unknown'} deferred"
+                )
+                return exc.partial_items
+            return None
+        except (GitHubAPIError, RateLimitDeferred, OSError, ValueError) as exc:
             complete = False
             errors.append(f"{label}: {exc}")
             return None
@@ -1058,7 +1075,9 @@ def scan_repository(
     try:
         runs, run_warnings = fetch_workflow_runs(full_name, token, previous)
         warnings.extend(run_warnings)
-    except GitHubAPIError as exc:
+        if run_warnings:
+            complete = False
+    except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred) as exc:
         if "HTTP 403" in str(exc) or "HTTP 404" in str(exc):
             warnings.append(f"workflow runs are not accessible with this token: {exc}")
             runs = []
