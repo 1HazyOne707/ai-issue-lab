@@ -222,23 +222,19 @@ class RateLimitDeferred(RuntimeError):
         self.status_code = status_code
 
 
-def read_response_with_rate_limit_retry(
+def open_response_with_rate_limit_retry(
     request: Any,
     *,
     timeout: float,
     opener: Callable[..., Any],
-) -> bytes:
-    """Read a GET response, retrying only recognized GitHub primary/secondary limits."""
+) -> Any:
+    """Open a GET response, retrying only recognized GitHub primary/secondary limits."""
     budget = current_budget()
     for attempt in range(DEFAULT_MAX_RATE_LIMIT_RETRIES + 1):
         if budget is not None:
             budget.consume_request()
         try:
-            with opener(request, timeout=timeout) as response:
-                payload = response.read()
-                if budget is not None:
-                    budget._check_time()
-                return payload
+            return opener(request, timeout=timeout)
         except HTTPError as exc:
             body = exc.read()
             try:
@@ -269,3 +265,18 @@ def read_response_with_rate_limit_retry(
                     ) from exc
                 time.sleep(delay)
     raise RuntimeError("unreachable rate-limit retry state")
+
+
+def read_response_with_rate_limit_retry(
+    request: Any,
+    *,
+    timeout: float,
+    opener: Callable[..., Any],
+) -> bytes:
+    """Read a GET response through the shared rate-limit retry policy."""
+    budget = current_budget()
+    with open_response_with_rate_limit_retry(request, timeout=timeout, opener=opener) as response:
+        payload = response.read()
+    if budget is not None:
+        budget._check_time()
+    return payload
