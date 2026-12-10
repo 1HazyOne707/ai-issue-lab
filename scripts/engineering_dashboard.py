@@ -869,6 +869,8 @@ def render_markdown(dashboard: dict[str, Any]) -> str:
                                 f"  - Evidence: [{markdown_escape(evidence_label)}]({evidence_url}) "
                                 f"({markdown_escape(evidence_link.get('status', 'unknown'))})"
                             )
+                    for limitation in item.get("limitations", []):
+                        lines.append(f"  - Limitation: {markdown_escape(limitation)}")
                 else:
                     item_url = safe_github_url(item.get("url")) or safe_github_url(category.get("source_url"))
                     item_label = markdown_escape(item.get("title") or item.get("name") or "Untitled")
@@ -903,7 +905,12 @@ def render_html(dashboard: dict[str, Any]) -> str:
                 if name == "agent_findings":
                     link = item.get("source_url")
                     label = item.get("claim") or item.get("finding_id")
-                    meta = f"{item.get('finding_type')} · {item.get('validation_status')} · {item.get('freshness_status')}"
+                    confidence = item.get("confidence") if isinstance(item.get("confidence"), dict) else {}
+                    meta = (
+                        f"{item.get('finding_type')} · confidence {confidence.get('level', 'unknown')} · "
+                        f"{item.get('validation_status')} · causality established: {item.get('causality_established')} · "
+                        f"{item.get('freshness_status')}"
+                    )
                 else:
                     link = item.get("url")
                     label = item.get("title") or item.get("name") or item.get("id")
