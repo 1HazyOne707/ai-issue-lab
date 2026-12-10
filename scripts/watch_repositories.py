@@ -682,7 +682,28 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
             "partial" if available_logs else "truncated" if truncated_logs else "unavailable"
         )
     except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred, ValueError, TypeError) as exc:
-        incident["jobs_status"] = "failed"
+        partial_jobs = exc.partial_items if isinstance(exc, ScanBudgetExceeded) else None
+        if partial_jobs:
+            incident["failed_jobs"] = [
+                {
+                    "job_id": job.get("id"), "name": job.get("name"),
+                    "conclusion": job.get("conclusion"), "url": job.get("html_url"),
+                    "failed_steps": [
+                        {
+                            "name": step.get("name"), "number": step.get("number"),
+                            "conclusion": step.get("conclusion"),
+                            "started_at": step.get("started_at"),
+                            "completed_at": step.get("completed_at"),
+                        }
+                        for step in job.get("steps", []) if isinstance(step, dict)
+                        and step.get("conclusion") in FAILURE_CONCLUSIONS
+                    ],
+                }
+                for job in partial_jobs if job.get("conclusion") in FAILURE_CONCLUSIONS
+            ]
+            incident["jobs_status"] = "partial"
+        else:
+            incident["jobs_status"] = "failed"
         incident["logs_status"] = "not_attempted"
         incident["evidence_errors"].append(f"failed job details: {exc}")
     incident["commit_comparison"] = None
