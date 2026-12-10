@@ -843,11 +843,23 @@ def render_markdown(dashboard: dict[str, Any]) -> str:
             for item in category.get("items", []):
                 if category_name == "agent_findings":
                     confidence = item.get("confidence") or {}
+                    source_url = safe_github_url(item.get("source_url"))
+                    source_label = f"[source run]({source_url})" if source_url else "source unavailable"
                     lines.append(
                         f"- {markdown_escape(item.get('category'))}: {markdown_escape(item.get('claim'))} "
                         f"(confidence {markdown_escape(confidence.get('level', 'unknown'))}; "
-                        f"validation {markdown_escape(item.get('validation_status'))}; source {item.get('source_url') or 'unavailable'})"
+                        f"validation {markdown_escape(item.get('validation_status'))}; {source_label})"
                     )
+                    for evidence_link in item.get("evidence_links", []):
+                        evidence_url = safe_github_url(evidence_link.get("url"))
+                        evidence_label = evidence_link.get("path") or evidence_link.get("evidence_id")
+                        if evidence_link.get("line") is not None:
+                            evidence_label = f"{evidence_label}:{evidence_link['line']}"
+                        if evidence_url:
+                            lines.append(
+                                f"  - Evidence: [{markdown_escape(evidence_label)}]({evidence_url}) "
+                                f"({markdown_escape(evidence_link.get('status', 'unknown'))})"
+                            )
                 else:
                     item_url = safe_github_url(item.get("url")) or safe_github_url(category.get("source_url"))
                     item_label = markdown_escape(item.get("title") or item.get("name") or "Untitled")
@@ -890,6 +902,17 @@ def render_html(dashboard: dict[str, Any]) -> str:
                 safe_link = safe_github_url(link)
                 anchor = f'<a href="{esc(safe_link)}" rel="noreferrer">{esc(label)}</a>' if safe_link else esc(label)
                 items.append(f"<li>{anchor}<small>{esc(meta)}</small></li>")
+                if name == "agent_findings":
+                    for evidence_link in item.get("evidence_links", []):
+                        evidence_url = safe_github_url(evidence_link.get("url"))
+                        evidence_label = evidence_link.get("path") or evidence_link.get("evidence_id")
+                        if evidence_link.get("line") is not None:
+                            evidence_label = f"{evidence_label}:{evidence_link['line']}"
+                        if evidence_url:
+                            items.append(
+                                f'<li><a href="{esc(evidence_url)}" rel="noreferrer">Evidence: '
+                                f'{esc(evidence_label)}</a></li>'
+                            )
             artifact = category.get("artifact") or {}
             if name == "agent_findings" and artifact.get("artifact_run_url"):
                 items.append(
