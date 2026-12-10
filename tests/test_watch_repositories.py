@@ -526,6 +526,59 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertEqual(previous["url"], "prior")
         self.assertEqual(request.call_args.args[0], "/repos/acme/project/actions/workflows/4/runs")
 
+    def test_previous_successful_run_paginates_past_runs_newer_than_failure(self):
+        failed = {
+            "id": 9, "workflow_id": 4, "head_branch": "main",
+            "created_at": "2026-12-07T12:00:00Z",
+        }
+        first_page = {
+            "workflow_runs": [
+                {
+                    "id": index, "conclusion": "success",
+                    "created_at": "2026-12-07T13:00:00Z",
+                    "head_branch": "main",
+                }
+                for index in range(watch_repositories.PAGE_SIZE)
+            ],
+        }
+        second_page = {"workflow_runs": [{
+            "id": 8, "conclusion": "success", "created_at": "2026-12-07T11:00:00Z",
+            "head_sha": "prior-sha", "head_branch": "main", "html_url": "prior-run",
+        }]}
+        with patch.object(
+            watch_repositories, "request_json", side_effect=[first_page, second_page],
+        ) as request:
+            previous = watch_repositories.fetch_previous_successful_run(
+                "acme/project", "token", failed,
+            )
+        self.assertEqual(previous["run_id"], 8)
+        self.assertEqual(previous["url"], "prior-run")
+        self.assertIn("page=1", str(request.call_args_list[0].args[2]))
+        self.assertIn("page=2", str(request.call_args_list[1].args[2]))
+
+    def test_previous_successful_run_page_budget_reports_incomplete_history(self):
+        failed = {
+            "id": 9, "workflow_id": 4, "head_branch": "main",
+            "created_at": "2026-12-07T12:00:00Z",
+        }
+        page = {
+            "workflow_runs": [
+                {
+                    "id": index, "conclusion": "success",
+                    "created_at": "2026-12-07T13:00:00Z",
+                    "head_branch": "main",
+                }
+                for index in range(watch_repositories.PAGE_SIZE)
+            ],
+        }
+        budget = ScanBudget(max_requests=10, max_pages=1, max_repositories=1, max_elapsed_seconds=30)
+        with use_budget(budget), patch.object(watch_repositories, "request_json", return_value=page):
+            with self.assertRaises(ScanBudgetExceeded) as raised:
+                watch_repositories.fetch_previous_successful_run("acme/project", "token", failed)
+        self.assertEqual(raised.exception.next_page, 2)
+        self.assertEqual(raised.exception.pages_collected, 1)
+        self.assertEqual(budget.exhausted_reason, "pages")
+
     def test_ci_alert_targets_only_configured_recipient_and_contains_evidence_links(self):
         event = {
             "repository": "acme/project", "url": "https://example.test/run/7",
