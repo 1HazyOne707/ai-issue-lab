@@ -224,6 +224,9 @@ class RateLimitDeferred(ScanBudgetExceeded):
             retry_after_seconds=retry_after_seconds,
         )
         self.status_code = status_code
+        budget = current_budget()
+        if budget is not None and budget.exhausted_reason is None:
+            budget.exhausted_reason = "rate_limit_retries_exhausted"
 
 
 def open_response_with_rate_limit_retry(
