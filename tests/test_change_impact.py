@@ -39,6 +39,8 @@ def graph(revision, edges):
 
 class ChangeImpactTests(unittest.TestCase):
     def build(self, before, after, **kwargs):
+        before.setdefault("repository", {}).update({"id": "owner/repo", "revision": "rev-before"})
+        after.setdefault("repository", {}).update({"id": "owner/repo", "revision": "rev-after"})
         return build_change_impact(
             before, after, repository_id="owner/repo",
             before_revision="rev-before", after_revision="rev-after", **kwargs,
@@ -165,6 +167,28 @@ class ChangeImpactTests(unittest.TestCase):
         result = self.build(before, after)
         self.assertEqual(result["import_changes"]["added"], [])
         self.assertEqual(result["import_changes"]["removed"], [])
+
+    def test_missing_index_revision_metadata_is_explicit_unknown(self):
+        before = index([])
+        after = index([])
+        result = build_change_impact(
+            before, after, repository_id="owner/repo",
+            before_revision="rev-before", after_revision="rev-after",
+        )
+        self.assertEqual(result["input_provenance"]["before"]["revision"], "missing")
+        self.assertIn("index_revision_provenance_missing", {item["reason"] for item in result["unknown_impact"]})
+        self.assertEqual(result["coverage"]["status"], "partial")
+
+    def test_mismatched_index_revision_is_rejected(self):
+        before = index([])
+        after = index([])
+        before["repository"].update({"id": "owner/repo", "revision": "wrong"})
+        after["repository"].update({"id": "owner/repo", "revision": "rev-after"})
+        with self.assertRaises(ValueError):
+            build_change_impact(
+                before, after, repository_id="owner/repo",
+                before_revision="rev-before", after_revision="rev-after",
+            )
 
     def test_revision_and_graph_identity_are_validated(self):
         before = index([])
