@@ -19,7 +19,7 @@ Issues, pull requests, and CI run metadata are fetched live during dashboard gen
 
 Agent findings are read from a previously generated watcher artifact, so their source mode is `cached_artifact`. The artifact creation time is compared with `stale_after_hours` (default 24). Findings from older artifacts are marked stale rather than presented as current. A missing artifact is reported as `not_found`; an artifact with no supported finding bundle is reported as `no_typed_findings`. Unsupported finding-bundle schema versions are not interpreted.
 
-Finding records preserve their type, confidence, evidence references, validation status, limitations, and source links. The dashboard does not turn path overlap into causation or generate new diagnoses.
+Finding records preserve their type, confidence, evidence references, validation status, limitations, and source links. The dashboard does not turn path overlap into causation or generate new diagnoses. It requires watcher report schema 1.2 or later and finding-bundle schema 1.0; older report schemas, unsupported bundle versions, and malformed bundles are reported as unsupported/invalid coverage, not silently treated as an empty findings set.
 
 ## Authorization and privacy
 
