@@ -118,6 +118,20 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertEqual(len(runs), 101)
         self.assertEqual(warnings, [])
 
+    def test_explicit_repository_resolution_is_bounded_before_api_calls(self):
+        budget = ScanBudget(max_requests=10, max_pages=10, max_repositories=1, max_elapsed_seconds=30)
+        with use_budget(budget), patch.object(
+            watch_repositories, "request_json",
+            return_value={"full_name": "acme/one", "private": False, "archived": False},
+        ) as request:
+            repositories, scope, errors = watch_repositories.select_repositories(
+                "acme", "token", ["acme/one", "acme/two"],
+            )
+        self.assertEqual(scope, "explicit_allowlist")
+        self.assertEqual([item["full_name"] for item in repositories], ["acme/one"])
+        self.assertEqual(request.call_count, 1)
+        self.assertTrue(any("1 remaining selection(s) were deferred" in error for error in errors))
+
     def test_collection_page_budget_returns_partial_items_and_next_page(self):
         page = [{"id": index} for index in range(watch_repositories.PAGE_SIZE)]
         budget = ScanBudget(max_requests=10, max_pages=1, max_repositories=1, max_elapsed_seconds=30)
