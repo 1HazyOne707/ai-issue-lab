@@ -718,7 +718,7 @@ def collect_dashboard(
                     "reason": str(exc),
                     "categories": {},
                 })
-                deferred_inputs.extend(range(index + 1, len(repositories) + 1))
+                deferred_inputs.extend(range(index, len(repositories) + 1))
                 break
             except (GitHubAPIError, ValueError) as exc:
                 records.append({
