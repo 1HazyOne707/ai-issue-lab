@@ -112,6 +112,9 @@ def _config_files(root: Path, max_bytes: int) -> tuple[list[dict[str, Any]], dic
                     match = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
                     if match:
                         parsed.append((match.group(1), None, number))
+            if suffix in {".yaml", ".yml"}:
+                status = "unsupported_format"
+                errors.append({"path": relative, "reason": "yaml_parser_not_enabled"})
             for key, value, line in parsed:
                 record = {
                     "id": _stable_id("config_definition", relative, line, key),
