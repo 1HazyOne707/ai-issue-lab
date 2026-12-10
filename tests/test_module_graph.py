@@ -67,8 +67,8 @@ class ModuleGraphTests(unittest.TestCase):
             root = Path(temporary)
             (root / "pkg").mkdir()
             (root / "pkg" / "__init__.py").write_text("", encoding="utf-8")
-            (root / "pkg" / "a.py").write_text("from . import b\\n", encoding="utf-8")
-            (root / "pkg" / "b.py").write_text("VALUE = 1\\n", encoding="utf-8")
+            (root / "pkg" / "a.py").write_text("from . import b\n", encoding="utf-8")
+            (root / "pkg" / "b.py").write_text("VALUE = 1\n", encoding="utf-8")
             indexed = index_repository(root)
         graph = self.build(indexed)
         edge = next(e for e in graph["edges"] if e["source_module"] == "pkg.a")
@@ -80,13 +80,13 @@ class ModuleGraphTests(unittest.TestCase):
             root = Path(temporary)
             (root / "pkg").mkdir()
             (root / "pkg" / "__init__.py").write_text(
-                "from .impl import helper\\n", encoding="utf-8"
+                "from .impl import helper\n", encoding="utf-8"
             )
             (root / "pkg" / "impl.py").write_text(
-                "def helper():\\n    return 1\\n", encoding="utf-8"
+                "def helper():\n    return 1\n", encoding="utf-8"
             )
             (root / "client.py").write_text(
-                "from pkg import helper\\n", encoding="utf-8"
+                "from pkg import helper\n", encoding="utf-8"
             )
             indexed = index_repository(root)
         graph = self.build(indexed)
