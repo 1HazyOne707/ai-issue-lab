@@ -24,7 +24,7 @@ def make_zip(entries):
 
 class FakeClient:
     def __init__(self, archive=None, jobs=None, missing=False):
-        self.archive = archive
+        self.archive = archive if archive is not None else make_zip({})
         self.jobs = jobs if jobs is not None else []
         self.missing = missing
         self.downloaded = []
@@ -64,7 +64,7 @@ def failed_job(job_id=10):
 class CIFailureEvidenceTests(unittest.TestCase):
     def test_archive_extracts_relevant_redacted_excerpt(self):
         archive = make_zip({
-            "10_tests.txt": "setup ok\nline two\n##[error] password=hunter2\nTraceback (most recent call last):\nAssertionError: ghp_abcdefghijklmnopqrstuvwxyz123456\nfinished\n",
+            "10_tests.txt": "setup ok\nline two\necho hunter2\n##[error] password=hunter2\nTraceback (most recent call last):\nAssertionError: ghp_abcdefghijklmnopqrstuvwxyz123456\nfinished\n",
         })
         result = extract_log_archive(archive, configured_secrets=["hunter2"])
         entry = result["entries"][0]
