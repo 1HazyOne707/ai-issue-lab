@@ -7,6 +7,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from scripts import analyze_issue
+from scripts.github_api import ScanBudget, ScanBudgetExceeded, use_budget
 
 
 class AnalyzeIssueTests(unittest.TestCase):
@@ -84,6 +85,50 @@ A reproducible issue summary.
         self.assertEqual(len(comments), 101)
         self.assertIn("page=1", request.call_args_list[0].args[0])
         self.assertIn("page=2", request.call_args_list[1].args[0])
+
+    def test_fetch_comments_budget_exhaustion_preserves_partial_page_results(self):
+        first_page = [{"id": index} for index in range(analyze_issue.PAGE_SIZE)]
+        budget = ScanBudget(max_requests=10, max_pages=1, max_repositories=1, max_elapsed_seconds=30)
+        with use_budget(budget), patch.object(analyze_issue, "request_json", return_value=first_page):
+            with self.assertRaises(ScanBudgetExceeded) as raised:
+                analyze_issue.fetch_comments("acme", "project", 7, "token")
+        self.assertEqual(len(raised.exception.partial_items), 100)
+        self.assertEqual(raised.exception.next_page, 2)
+        self.assertEqual(raised.exception.pages_collected, 1)
+
+    def test_request_json_retries_a_secondary_rate_limit(self):
+        class FakeResponse:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self):
+                return b'{"title":"Recovered"}'
+
+        error = HTTPError(
+            "https://api.github.com/repos/acme/project/issues/7",
+            403, "Forbidden", {"Retry-After": "0"},
+            io.BytesIO(b'{"message":"secondary rate limit"}'),
+        )
+        with patch.object(analyze_issue, "urlopen", side_effect=[error, FakeResponse()]) as opener, patch(
+            "scripts.github_api.time.sleep"
+        ) as sleep:
+            result = analyze_issue.request_json(
+                "https://api.github.com/repos/acme/project/issues/7", "token",
+            )
+        self.assertEqual(result["title"], "Recovered")
+        self.assertEqual(opener.call_count, 2)
+        sleep.assert_called_once_with(0.0)
+
+    def test_build_report_records_partial_collection_coverage(self):
+        issue = {"title": "Example", "html_url": "https://github.com/acme/project/issues/7"}
+        report = analyze_issue.build_report(
+            "acme", "project", 7, issue, [],
+            {"status": "partial", "comments_collected": 100, "next_page": 2},
+        )
+        self.assertEqual(report["collection"]["status"], "partial")
+        self.assertEqual(report["collection"]["next_page"], 2)
+        self.assertIn("Status: partial", analyze_issue.render_markdown(report))
 
     def test_request_json_surfaces_github_api_errors(self):
         error = HTTPError(
