@@ -156,6 +156,8 @@ def fetch_workflow_jobs(full_name: str, run_id: int, token: str) -> list[dict[st
         jobs.extend(page_jobs)
         if len(page_jobs) < PAGE_SIZE:
             return jobs
+    if budget is not None:
+        budget.exhausted_reason = budget.exhausted_reason or "pages"
     raise ScanBudgetExceeded(
         f"workflow job pagination reached the {max_pages}-page safety limit",
         resource="pages", partial_items=jobs, next_page=max_pages + 1, pages_collected=max_pages,
@@ -776,6 +778,8 @@ def collection(path: str, token: str, params: dict[str, Any] | None = None) -> l
         if len(payload) < PAGE_SIZE:
             return items
         page += 1
+    if budget is not None:
+        budget.exhausted_reason = budget.exhausted_reason or "pages"
     raise ScanBudgetExceeded(
         f"pagination page budget reached for {path}",
         resource="pages", partial_items=items, next_page=page, pages_collected=page - 1,
@@ -889,6 +893,8 @@ def fetch_workflow_runs(full_name: str, token: str, since: datetime) -> tuple[li
         if oldest < since:
             break
     else:
+        if budget is not None:
+            budget.exhausted_reason = budget.exhausted_reason or "pages"
         warnings.append(f"workflow run pagination reached the {max_pages}-page safety limit")
     if total_count is not None and total_count > len(runs) and not warnings:
         oldest = min((parse_time(item.get("updated_at"), utc_now()) for item in runs), default=utc_now())
