@@ -96,6 +96,18 @@ A reproducible issue summary.
         self.assertEqual(raised.exception.next_page, 2)
         self.assertEqual(raised.exception.pages_collected, 1)
 
+    def test_fetch_comments_preserves_prior_pages_when_api_error_interrupts_collection(self):
+        first_page = [{"id": index} for index in range(analyze_issue.PAGE_SIZE)]
+        with patch.object(
+            analyze_issue, "request_json",
+            side_effect=[first_page, analyze_issue.GitHubAPIError("HTTP 403: permission denied")],
+        ):
+            with self.assertRaises(analyze_issue.GitHubAPIError) as raised:
+                analyze_issue.fetch_comments("acme", "project", 7, "token")
+        self.assertEqual(len(raised.exception.partial_items), analyze_issue.PAGE_SIZE)
+        self.assertEqual(raised.exception.next_page, 2)
+        self.assertEqual(raised.exception.pages_collected, 1)
+
     def test_request_json_retries_a_secondary_rate_limit(self):
         class FakeResponse:
             def __enter__(self):
