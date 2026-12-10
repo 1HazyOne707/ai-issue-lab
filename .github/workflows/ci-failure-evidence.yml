@@ -13,18 +13,8 @@ on:
       - '.github/workflows/ci-failure-evidence.yml'
   workflow_dispatch:
     inputs:
-      owner:
-        description: Repository owner
-        required: true
-        default: 1HazyOne707
-        type: string
-      repo:
-        description: Repository name
-        required: true
-        default: ai-issue-lab
-        type: string
       run_id:
-        description: Failed workflow run ID
+        description: Failed workflow run ID in this repository
         required: true
         type: number
 
@@ -45,7 +35,7 @@ jobs:
         run: python -m unittest discover -s tests -v
 
   collect:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -58,11 +48,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CI_REDACT_SECRETS: ${{ secrets.CI_REDACT_SECRETS }}
+          TARGET_RUN_ID: ${{ inputs.run_id }}
         run: |
           python scripts/ci_failure_evidence.py \
-            --owner "${{ inputs.owner }}" \
-            --repo "${{ inputs.repo }}" \
-            --run-id "${{ inputs.run_id }}" \
+            --owner "${GITHUB_REPOSITORY%%/*}" \
+            --repo "${GITHUB_REPOSITORY#*/}" \
+            --run-id "$TARGET_RUN_ID" \
             --output-dir ci-failure-evidence
       - name: Add evidence packet to workflow summary
         if: always()
@@ -74,7 +65,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ci-failure-evidence-${{ inputs.owner }}-${{ inputs.repo }}-${{ inputs.run_id }}-${{ github.run_id }}
+          name: ci-failure-evidence-${{ github.run_id }}
           path: ci-failure-evidence/
           if-no-files-found: warn
           retention-days: 30
