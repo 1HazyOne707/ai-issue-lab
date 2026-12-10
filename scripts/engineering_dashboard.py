@@ -91,11 +91,11 @@ def parse_repositories(value: str) -> list[str]:
         raise ValueError("an explicit --repositories allowlist is required")
     repositories: list[str] = []
     seen: set[str] = set()
-    for raw in value.split(","):
+    for position, raw in enumerate(value.split(","), start=1):
         item = raw.strip()
         parts = item.split("/")
         if len(parts) != 2 or not re.fullmatch(r"[A-Za-z0-9-]+", parts[0]) or not re.fullmatch(r"[A-Za-z0-9_.-]+", parts[1]):
-            raise ValueError(f"invalid repository reference at allowlist position {len(repositories) + 1}")
+            raise ValueError(f"invalid repository reference at allowlist position {position}")
         key = item.casefold()
         if key not in seen:
             seen.add(key)
