@@ -135,18 +135,31 @@ def request_bytes(path: str, token: str) -> bytes:
 
 def fetch_workflow_jobs(full_name: str, run_id: int, token: str) -> list[dict[str, Any]]:
     jobs: list[dict[str, Any]] = []
-    for page in range(1, 101):
-        payload = request_json(
-            f"/repos/{full_name}/actions/runs/{run_id}/jobs", token,
-            {"per_page": PAGE_SIZE, "page": page},
-        )
+    budget = current_budget()
+    max_pages = budget.max_pages if budget is not None else 100
+    for page in range(1, max_pages + 1):
+        try:
+            if budget is not None:
+                budget.consume_page()
+            payload = request_json(
+                f"/repos/{full_name}/actions/runs/{run_id}/jobs", token,
+                {"per_page": PAGE_SIZE, "page": page},
+            )
+        except ScanBudgetExceeded as exc:
+            exc.partial_items = jobs
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            raise
         if not isinstance(payload, dict) or not isinstance(payload.get("jobs"), list):
             raise GitHubAPIError("workflow jobs response is missing jobs array")
         page_jobs = [job for job in payload["jobs"] if isinstance(job, dict)]
         jobs.extend(page_jobs)
         if len(page_jobs) < PAGE_SIZE:
             return jobs
-    raise GitHubAPIError("workflow jobs pagination reached the 100-page safety limit")
+    raise ScanBudgetExceeded(
+        f"workflow job pagination reached the {max_pages}-page safety limit",
+        resource="pages", partial_items=jobs, next_page=max_pages + 1, pages_collected=max_pages,
+    )
 
 
 def _normalise_log_name(value: str) -> str:
@@ -744,15 +757,29 @@ def collection(path: str, token: str, params: dict[str, Any] | None = None) -> l
     query.setdefault("per_page", PAGE_SIZE)
     items: list[dict[str, Any]] = []
     page = 1
-    while True:
-        query["page"] = page
-        payload = request_json(path, token, query)
+    budget = current_budget()
+    max_pages = budget.max_pages if budget is not None else 100
+    while page <= max_pages:
+        try:
+            if budget is not None:
+                budget.consume_page()
+            query["page"] = page
+            payload = request_json(path, token, query)
+        except ScanBudgetExceeded as exc:
+            exc.partial_items = items
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            raise
         if not isinstance(payload, list) or any(not isinstance(item, dict) for item in payload):
             raise GitHubAPIError(f"Expected an array of objects ({path}, page {page})")
         items.extend(payload)
         if len(payload) < PAGE_SIZE:
             return items
         page += 1
+    raise ScanBudgetExceeded(
+        f"pagination page budget reached for {path}",
+        resource="pages", partial_items=items, next_page=page, pages_collected=page - 1,
+    )
 
 
 def discover_repositories(owner: str, token: str) -> tuple[list[dict[str, Any]], str]:
@@ -831,12 +858,22 @@ def fetch_workflow_runs(full_name: str, token: str, since: datetime) -> tuple[li
     runs: list[dict[str, Any]] = []
     warnings: list[str] = []
     total_count: int | None = None
-    max_pages = 100
+    budget = current_budget()
+    max_pages = budget.max_pages if budget is not None else 100
     for page in range(1, max_pages + 1):
-        payload = request_json(
-            f"/repos/{full_name}/actions/runs", token,
-            {"per_page": PAGE_SIZE, "page": page},
-        )
+        try:
+            if budget is not None:
+                budget.consume_page()
+            payload = request_json(
+                f"/repos/{full_name}/actions/runs", token,
+                {"per_page": PAGE_SIZE, "page": page},
+            )
+        except ScanBudgetExceeded as exc:
+            warnings.append(f"workflow run coverage deferred at page {page}: {exc}")
+            exc.partial_items = runs
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            break
         if not isinstance(payload, dict) or not isinstance(payload.get("workflow_runs"), list):
             raise GitHubAPIError("workflow runs response is missing workflow_runs array")
         if total_count is None and isinstance(payload.get("total_count"), int):
