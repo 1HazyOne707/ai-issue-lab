@@ -1018,6 +1018,7 @@ def scan_repository(
     errors: list[str] = []
     warnings: list[str] = []
     complete = True
+    budget = current_budget()
     now = utc_now()
     previous = parse_time(repo_state.get("last_successful_scan"), now - timedelta(hours=lookback_hours))
     since = (previous - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
