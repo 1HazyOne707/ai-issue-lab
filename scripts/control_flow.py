@@ -181,6 +181,10 @@ class _FunctionCFG:
                 self._edge(wrapper, final_body_entry, "finally_execute")
                 normal_successor = wrapper
 
+            unhandled_target = self._route(
+                unhandled_exception or self.exit_id, loop, (), unhandled_exception or self.exit_id,
+                finalizers_with_current,
+            )
             handler_entries: list[str] = []
             for handler in statement.handlers:
                 handler_line = getattr(handler, "lineno", line)
@@ -196,10 +200,6 @@ class _FunctionCFG:
             else_entry = self._block(
                 statement.orelse, normal_successor, loop, exception_targets,
                 unhandled_target, finalizers_with_current,
-            )
-            unhandled_target = self._route(
-                unhandled_exception or self.exit_id, loop, (), unhandled_exception or self.exit_id,
-                finalizers_with_current,
             )
             body_entry = self._block(
                 statement.body, else_entry, loop, tuple(handler_entries),
