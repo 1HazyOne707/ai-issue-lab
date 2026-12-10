@@ -899,7 +899,9 @@ def select_repositories(
     repositories: list[dict[str, Any]] = []
     errors: list[str] = []
     seen: set[str] = set()
-    for raw_name in selected:
+    budget = current_budget()
+    max_selections = budget.max_repositories if budget is not None else 100
+    for index, raw_name in enumerate(selected):
         name = raw_name.strip()
         if not name:
             continue
@@ -913,6 +915,12 @@ def select_repositories(
             continue
         if full_name.casefold() in seen:
             continue
+        if len(seen) >= max_selections:
+            remaining = len(selected) - index
+            errors.append(
+                f"Repository selection reached the configured limit; {remaining} remaining selection(s) were deferred."
+            )
+            break
         seen.add(full_name.casefold())
         try:
             repo = request_json(f"/repos/{full_name}", token)
