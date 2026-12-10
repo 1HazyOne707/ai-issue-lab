@@ -755,8 +755,10 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
                     full_name, token, str(incident["head_sha"]), changed_files,
                 )
                 incident["test_candidate_status"] = incident["test_candidates"]["status"]
-            except GitHubAPIError as exc:
-                incident["test_candidate_status"] = "failed"
+            except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred) as exc:
+                incident["test_candidate_status"] = (
+                    "deferred_budget" if isinstance(exc, ScanBudgetExceeded) else "failed"
+                )
                 incident["evidence_errors"].append(f"test candidate discovery: {exc}")
         else:
             incident["test_candidate_status"] = "unavailable_no_changed_files_or_failed_sha"
