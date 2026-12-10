@@ -215,12 +215,14 @@ def rate_limit_delay_seconds(
     return None
 
 
-class RateLimitDeferred(RuntimeError):
-    """GitHub rate-limit retry could not be completed within configured bounds."""
+class RateLimitDeferred(ScanBudgetExceeded):
+    """A rate-limit retry was deferred; partial collection metadata is preserved."""
 
     def __init__(self, message: str, *, retry_after_seconds: float, status_code: int) -> None:
-        super().__init__(message)
-        self.retry_after_seconds = retry_after_seconds
+        super().__init__(
+            message, resource="rate_limit_wait",
+            retry_after_seconds=retry_after_seconds,
+        )
         self.status_code = status_code
 
 
