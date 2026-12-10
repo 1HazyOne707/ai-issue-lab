@@ -474,7 +474,8 @@ def fetch_commit_comparison(
     files_status = "complete"
     commits_status = "unavailable"
     budget = current_budget()
-    for page in range(1, 4):
+    max_pages = budget.max_pages if budget is not None else 3
+    for page in range(1, max_pages + 1):
         try:
             if budget is not None:
                 budget.consume_page()
@@ -537,8 +538,10 @@ def fetch_commit_comparison(
             })
         if len(page_files) < PAGE_SIZE:
             break
-        if page == 3:
+        if page == max_pages:
             files_status = "partial_page_limit"
+            if budget is not None:
+                budget.exhausted_reason = budget.exhausted_reason or "pages"
             if len(page_commits or []) >= PAGE_SIZE:
                 commits_status = "partial_page_limit"
     assert comparison is not None
