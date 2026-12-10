@@ -151,7 +151,11 @@ def fetch_workflow_jobs(full_name: str, run_id: int, token: str) -> list[dict[st
             exc.pages_collected = page - 1
             raise
         if not isinstance(payload, dict) or not isinstance(payload.get("jobs"), list):
-            raise GitHubAPIError("workflow jobs response is missing jobs array")
+            exc = GitHubAPIError("workflow jobs response is missing jobs array")
+            exc.partial_items = jobs
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            raise exc
         page_jobs = [job for job in payload["jobs"] if isinstance(job, dict)]
         jobs.extend(page_jobs)
         if len(page_jobs) < PAGE_SIZE:
@@ -428,7 +432,10 @@ def fetch_previous_successful_run(
             exc.pages_collected = page - 1
             raise
         if not isinstance(payload, dict) or not isinstance(payload.get("workflow_runs"), list):
-            raise GitHubAPIError("previous successful workflow runs response is missing workflow_runs array")
+            exc = GitHubAPIError("previous successful workflow runs response is missing workflow_runs array")
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            raise exc
         page_runs = [run for run in payload["workflow_runs"] if isinstance(run, dict)]
         candidates = [
             run for run in page_runs
@@ -481,7 +488,11 @@ def fetch_commit_comparison(
             exc.pages_collected = page - 1
             raise
         if not isinstance(payload, dict) or not isinstance(payload.get("files"), list):
-            raise GitHubAPIError("commit comparison response is missing its files array")
+            exc = GitHubAPIError("commit comparison response is missing its files array")
+            exc.partial_items = files
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            raise exc
         if comparison is None:
             comparison = payload
         page_commits = payload.get("commits")
@@ -889,7 +900,11 @@ def collection(path: str, token: str, params: dict[str, Any] | None = None) -> l
             exc.pages_collected = page - 1
             raise
         if not isinstance(payload, list) or any(not isinstance(item, dict) for item in payload):
-            raise GitHubAPIError(f"Expected an array of objects ({path}, page {page})")
+            exc = GitHubAPIError(f"Expected an array of objects ({path}, page {page})")
+            exc.partial_items = items
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            raise exc
         items.extend(payload)
         if len(payload) < PAGE_SIZE:
             return items
@@ -1006,7 +1021,12 @@ def fetch_workflow_runs(full_name: str, token: str, since: datetime) -> tuple[li
             exc.pages_collected = page - 1
             break
         if not isinstance(payload, dict) or not isinstance(payload.get("workflow_runs"), list):
-            raise GitHubAPIError("workflow runs response is missing workflow_runs array")
+            exc = GitHubAPIError("workflow runs response is missing workflow_runs array")
+            warnings.append(f"workflow run coverage incomplete at page {page}: {exc}")
+            exc.partial_items = runs
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            break
         if total_count is None and isinstance(payload.get("total_count"), int):
             total_count = payload["total_count"]
         page_runs = [item for item in payload["workflow_runs"] if isinstance(item, dict)]
