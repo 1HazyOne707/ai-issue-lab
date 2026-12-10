@@ -233,8 +233,9 @@ def coverage_record(
     error: str | None = None,
     source_timestamp: str | None = None,
     stale_after_hours: float = 24,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
-    source_age = age_hours(source_timestamp or collected_at)
+    source_age = age_hours(source_timestamp or collected_at, now)
     freshness_status = (
         "live" if source_mode == "live"
         else "stale" if source_age is not None and source_age > stale_after_hours
