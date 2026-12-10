@@ -176,7 +176,7 @@ def _parse_workflow(path: str, text: str) -> dict[str, Any]:
                 continue
             current_job = {
                 "id": job_id, "name": None, "runs_on": None, "needs": [],
-                "steps": [], "path": path, "line": i,
+                "steps": [], "path": path, "line": i, "opaque_fields": {},
             }
             continue
 
@@ -216,7 +216,7 @@ def _parse_workflow(path: str, text: str) -> dict[str, Any]:
             flush_step()
             current_step = {
                 "id": None, "name": None, "uses": None, "run": None,
-                "if": None, "path": path, "line": i,
+                "if": None, "path": path, "line": i, "opaque_fields": {},
             }
             first = body[1:].strip()
             parsed = _field(first) if first else None
@@ -225,7 +225,7 @@ def _parse_workflow(path: str, text: str) -> dict[str, Any]:
                 if key in {"id", "name", "uses", "run", "if", "shell", "working-directory"}:
                     current_step[key.replace("-", "_")] = _scalar(value)
                     if key == "run" and value in {"|", "|-", "|+", ">", ">-", ">+"}:
-                        block_indent = indent + 2
+                        block_indent = indent
                         block_lines = []
                         while i < len(lines):
                             block_line = lines[i]
@@ -249,7 +249,7 @@ def _parse_workflow(path: str, text: str) -> dict[str, Any]:
                 # Nested with/env maps are intentionally opaque, not misparsed as steps.
                 continue
             key, value = parsed
-            if key in {"id", "name", "uses", "run", "if", "shell", "working-directory"}:
+            if key in {"id", "name", "uses", "run", "if", "shell", "working-directory", "continue-on-error"}:
                 current_step[key.replace("-", "_")] = _scalar(value)
                 if key == "run" and value in {"|", "|-", "|+", ">", ">-", ">+"}:
                     block_indent = indent
@@ -266,7 +266,11 @@ def _parse_workflow(path: str, text: str) -> dict[str, Any]:
                         block_lines.append(block_line[block_indent + 2:] if len(block_line) > block_indent + 2 else "")
                         i += 1
                     current_step["run"] = "\n".join(block_lines)
-            # Other nested mappings such as with/env are intentionally opaque.
+            elif key in {"with", "env"}:
+                current_step["opaque_fields"][key] = {"line": i, "status": "opaque"}
+            else:
+                workflow["unsupported"].append({"line": i, "construct": f"unsupported_step_field:{key}"})
+            # Other nested mappings below with/env are intentionally opaque.
             continue
 
         if indent >= 8 and in_steps:
