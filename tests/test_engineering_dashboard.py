@@ -185,7 +185,11 @@ class EngineeringDashboardTests(unittest.TestCase):
             "events": [{
                 "repository": "acme/one",
                 "url": "https://github.com/acme/one/actions/runs/42",
-                "summary": {"incident": {"finding_bundle": bundle}},
+                "summary": {"incident": {
+                    "finding_bundle": bundle,
+                    "head_sha": "a" * 40,
+                    "run_url": "https://github.com/acme/one/actions/runs/42",
+                }},
             }],
         }
         artifact = {
@@ -208,6 +212,10 @@ class EngineeringDashboardTests(unittest.TestCase):
         self.assertEqual(findings[0]["source_url"], "https://github.com/acme/one/actions/runs/42")
         self.assertEqual(findings[0]["evidence_links"][0]["path"], "src/worker.py")
         self.assertEqual(findings[0]["evidence_links"][0]["line"], 17)
+        self.assertEqual(
+            findings[0]["evidence_links"][0]["url"],
+            f"https://github.com/acme/one/blob/{'a' * 40}/src/worker.py#L17",
+        )
         self.assertEqual(
             findings[0]["artifact_run_url"],
             "https://github.com/acme/one/actions/runs/77",
