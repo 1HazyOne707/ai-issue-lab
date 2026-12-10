@@ -49,11 +49,11 @@ class ChangeImpactTests(unittest.TestCase):
     def test_changed_signature_additions_and_removals_are_classified(self):
         before = index([
             symbol("old-update", "core", "core.py", "update", fingerprint="old-body", signature_fingerprint="sig-old"),
-            symbol("removed", "core", "core.py", "removed"),
+            symbol("removed", "core", "core.py", "removed", fingerprint="removed-fp"),
         ])
         after = index([
             symbol("new-update", "core", "core.py", "update", fingerprint="new-body", signature_fingerprint="sig-new"),
-            symbol("added", "core", "core.py", "added"),
+            symbol("added", "core", "core.py", "added", fingerprint="added-fp"),
         ])
         result = self.build(before, after)
         by_kind = {item["classification"]: item for item in result["symbol_changes"]}
