@@ -68,6 +68,12 @@ The deterministic data-flow skill traces supported local assignments, reads, par
 
 See [the data-flow contract](docs/data-flow.md) for invocation, limits, provenance, and unsupported cases. The analyzer consumes repository-index and control-flow identities and never executes target code.
 
+### Python configuration and interface contracts
+
+The deterministic contract analyzer inventories supported configuration sources, traces literal keys to consumers, indexes declared annotations/schemas/interfaces, and compares statically resolved call shapes with declared signatures. Dynamic configuration and ambiguous behavior remain unknown or candidate. Configuration values are not exposed, and no application code is executed.
+
+See [the configuration and interface contract](docs/config-contracts.md) for supported formats, CLI usage, provenance, and limitations.
+
 ### CI source investigation
 
 For a failed Actions run, the watcher now attempts to:
