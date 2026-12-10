@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "1.1"
 IGNORED_DIRECTORIES = {
     ".git", ".hg", ".svn", ".venv", "venv", "env", "__pycache__",
     ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".nox",
@@ -109,6 +109,7 @@ class _FileVisitor(ast.NodeVisitor):
                 "path": self.path, "module": self.module, "line": node.lineno,
                 "kind": "module", "local_name": local,
                 "target_module": target, "target_symbol": None,
+                "imported_name": alias.name,
             })
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
