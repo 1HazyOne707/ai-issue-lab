@@ -303,6 +303,33 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertIn("patch excerpt truncated", comparison["files"][0]["patch"])
         self.assertIn("base...head", request.call_args.args[0])
 
+    def test_commit_comparison_uses_configured_global_page_budget(self):
+        pages = []
+        for page_number in range(3):
+            pages.append({
+                "status": "ahead", "html_url": "https://example.test/compare/base...head",
+                "commits": [],
+                "files": [
+                    {"filename": f"src/page{page_number}-file{index}.py", "status": "modified"}
+                    for index in range(watch_repositories.PAGE_SIZE)
+                ],
+            })
+        pages.append({
+            "status": "ahead", "html_url": "https://example.test/compare/base...head",
+            "commits": [], "files": [{"filename": "src/final.py", "status": "modified"}],
+        })
+        budget = ScanBudget(max_requests=20, max_pages=4, max_repositories=1, max_elapsed_seconds=30)
+        with use_budget(budget), patch.object(
+            watch_repositories, "request_json", side_effect=pages,
+        ) as request:
+            comparison = watch_repositories.fetch_commit_comparison(
+                "acme/project", "token", "base", "head",
+            )
+        self.assertEqual(request.call_count, 4)
+        self.assertEqual(budget.pages, 4)
+        self.assertEqual(comparison["files_status"], "complete")
+        self.assertEqual(len(comparison["files"]), 301)
+
     def test_fetch_commit_comparison_preserves_commit_metadata(self):
         payload = {
             "status": "ahead", "html_url": "https://example.test/compare/base...head",
