@@ -673,9 +673,12 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
             try:
                 archive = request_bytes(f"/repos/{full_name}/actions/jobs/{job['id']}/logs", token)
                 incident["log_excerpts"].extend(extract_failed_log_excerpts(archive, [job]))
-            except GitHubAPIError as exc:
+            except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred) as exc:
                 logs_failed = True
                 incident["evidence_errors"].append(f"logs for job {job.get('name')}: {exc}")
+                if isinstance(exc, ScanBudgetExceeded):
+                    incident["logs_status"] = "partial" if incident["log_excerpts"] else "deferred"
+                    break
         available_logs = any(item.get("status") == "available" for item in incident["log_excerpts"])
         truncated_logs = any(item.get("status") == "truncated" for item in incident["log_excerpts"])
         incident["logs_status"] = "retrieved" if available_logs and not truncated_logs and not logs_failed else (
