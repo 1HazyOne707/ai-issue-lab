@@ -236,8 +236,8 @@ def coverage_record(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     source_age = (
-        age_hours(source_timestamp, now)
-        if source_mode == "cached_artifact"
+        None if source_mode == "none"
+        else age_hours(source_timestamp, now) if source_mode == "cached_artifact"
         else age_hours(source_timestamp or collected_at, now)
     )
     freshness_status = (
