@@ -1,0 +1,109 @@
+name: Engineering Dashboard
+
+on:
+  workflow_dispatch:
+    inputs:
+      repositories:
+        description: Explicit comma-separated public owner/repository allowlist; no repository discovery is performed
+        required: true
+        type: string
+      stale_after_hours:
+        description: Age after which cached watcher artifacts are marked stale
+        required: false
+        default: 24
+        type: number
+      max_requests:
+        description: Maximum GitHub API request attempts
+        required: false
+        default: 500
+        type: number
+      max_pages:
+        description: Maximum total paginated API pages
+        required: false
+        default: 200
+        type: number
+      max_repositories:
+        description: Maximum repositories to process
+        required: false
+        default: 20
+        type: number
+      max_elapsed_seconds:
+        description: Maximum collection time in seconds
+        required: false
+        default: 300
+        type: number
+  push:
+    paths:
+      - "scripts/engineering_dashboard.py"
+      - "scripts/github_api.py"
+      - "tests/test_engineering_dashboard.py"
+      - ".github/workflows/engineering-dashboard.yml"
+  pull_request:
+    paths:
+      - "scripts/engineering_dashboard.py"
+      - "scripts/github_api.py"
+      - "tests/test_engineering_dashboard.py"
+      - ".github/workflows/engineering-dashboard.yml"
+
+permissions:
+  actions: read
+  contents: read
+  issues: read
+  pull-requests: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run full test suite
+        run: python -m unittest discover -s tests -v
+
+  collect:
+    if: github.event_name == 'workflow_dispatch'
+    needs: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Collect explicitly authorized repositories
+        env:
+          GITHUB_TOKEN: ${{ secrets.DASHBOARD_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+          AUTHORIZED_REPOSITORIES: ${{ github.event.inputs.repositories }}
+          STALE_AFTER_HOURS: ${{ github.event.inputs.stale_after_hours || '24' }}
+          MAX_REQUESTS: ${{ github.event.inputs.max_requests || '500' }}
+          MAX_PAGES: ${{ github.event.inputs.max_pages || '200' }}
+          MAX_REPOSITORIES: ${{ github.event.inputs.max_repositories || '20' }}
+          MAX_ELAPSED_SECONDS: ${{ github.event.inputs.max_elapsed_seconds || '300' }}
+        run: |
+          python -m scripts.engineering_dashboard \
+            --repositories "$AUTHORIZED_REPOSITORIES" \
+            --stale-after-hours "$STALE_AFTER_HOURS" \
+            --max-requests "$MAX_REQUESTS" \
+            --max-pages "$MAX_PAGES" \
+            --max-repositories "$MAX_REPOSITORIES" \
+            --max-elapsed-seconds "$MAX_ELAPSED_SECONDS"
+      - name: Add dashboard summary
+        if: always()
+        run: |
+          if [ -f engineering-dashboard/engineering-dashboard.md ]; then
+            cat engineering-dashboard/engineering-dashboard.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload dashboard artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: engineering-dashboard-${{ github.run_id }}
+          path: engineering-dashboard/
+          if-no-files-found: error
+          retention-days: 30
