@@ -11,13 +11,14 @@ import ast
 import configparser
 import hashlib
 import json
+import os
 import re
 import tomllib
 from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = "1.0"
-CONFIG_SUFFIXES = {".json", ".toml", ".ini", ".cfg", ".env"}
+CONFIG_SUFFIXES = {".json", ".toml", ".ini", ".cfg", ".env", ".yaml", ".yml"}
 MAX_CONFIG_BYTES = 1_000_000
 
 
@@ -66,12 +67,19 @@ def _config_files(root: Path, max_bytes: int) -> tuple[list[dict[str, Any]], dic
     inventory: list[dict[str, Any]] = []
     definitions: dict[tuple[str, str], dict[str, Any]] = {}
     errors: list[dict[str, Any]] = []
-    for path in sorted(root.rglob("*")):
+    paths: list[Path] = []
+    for current, directories, filenames in os.walk(root, topdown=True, followlinks=False):
+        directories[:] = sorted(
+            name for name in directories
+            if name not in {".git", ".venv", "venv", "node_modules", "__pycache__", ".tox", "dist", "build"}
+            and not (Path(current) / name).is_symlink()
+        )
+        for filename in sorted(filenames):
+            paths.append(Path(current) / filename)
+    for path in sorted(paths):
         if not path.is_file() or path.is_symlink():
             continue
-        suffix = path.suffix.lower()
-        if path.name == ".env":
-            suffix = ".env"
+        suffix = ".env" if path.name == ".env" or path.name.startswith(".env.") else path.suffix.lower()
         if suffix not in CONFIG_SUFFIXES:
             continue
         relative = path.relative_to(root).as_posix()
@@ -218,6 +226,7 @@ class _SourceContracts(ast.NodeVisitor):
         is_schema = is_typeddict or any(base.split(".")[-1] in {"BaseModel", "Schema"} for base in bases)
         record = {
             "id": _stable_id("class_contract", self.path, node.lineno, qualified),
+            "symbol_id": self.symbol_ids.get((self.path, node.lineno, node.name)),
             "name": node.name, "qualified_name": qualified,
             "path": self.path, "line": node.lineno, "end_line": node.end_lineno,
             "bases": bases, "decorators": decorators, "methods": methods,
@@ -291,7 +300,7 @@ class _SourceContracts(ast.NodeVisitor):
         if func in self.getenv_aliases or func.endswith(".getenv") and func.split(".")[0] in self.os_aliases:
             key = node.args[0].value if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str) else None
             self._config_read("environment", key, node, consumer, dynamic=key is None)
-        elif func.endswith(".environ.get") and func.split(".")[0] in self.os_aliases:
+        elif (func.endswith(".environ.get") and func.split(".")[0] in self.os_aliases) or any(func == f"{alias}.get" for alias in self.environ_aliases):
             key = node.args[0].value if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str) else None
             self._config_read("environment", key, node, consumer, dynamic=key is None)
         elif func.endswith(".read") and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id in self.configparser_variables:
@@ -339,15 +348,16 @@ class _SourceContracts(ast.NodeVisitor):
 
     def _subscript_path(self, node: ast.AST) -> tuple[str | None, str | None, bool]:
         parts: list[str] = []
+        dynamic = False
         current = node
         while isinstance(current, ast.Subscript):
             if isinstance(current.slice, ast.Constant) and isinstance(current.slice.value, (str, int)):
                 parts.append(str(current.slice.value))
             else:
-                return (current.value.id if isinstance(current.value, ast.Name) else None, None, True)
+                dynamic = True
             current = current.value
         if isinstance(current, ast.Name):
-            return current.id, ".".join(reversed(parts)), False
+            return current.id, None if dynamic else ".".join(reversed(parts)), dynamic
         return None, None, True
 
     def _attribute_path(self, node: ast.AST) -> tuple[str | None, str | None]:
@@ -365,7 +375,7 @@ class _SourceContracts(ast.NodeVisitor):
                      file_path: str | None = None) -> None:
         location = self._location(node)
         self.config_reads.append({
-            "id": _stable_id("config_read", self.path, location["line"], f"{source}:{key or 'dynamic'}"),
+            "id": _stable_id("config_read", self.path, location["line"], f"{source}:{key or 'dynamic'}:{location['column']}"),
             "source": source, "key": key, "dynamic": dynamic,
             "variable": variable, "file_path": file_path,
             "consumer": consumer, "source_location": location,
@@ -436,18 +446,19 @@ def _compare_call_contracts(call_sites: list[dict[str, Any]], call_edges: list[d
             if call["has_star_args"]:
                 status = "unknown_star_arguments"
             else:
-                if len(call["positional_count"] if isinstance(call["positional_count"], list) else range(call["positional_count"])) > len(positional) and not varargs:
+                if call["positional_count"] > len(positional) and not varargs:
                     mismatches.append("too_many_positional_arguments")
                 positional_supplied = min(call["positional_count"], len(positional))
                 for parameter in positional[:positional_supplied]:
                     supplied_keywords.discard(parameter["name"])
                 for parameter in positional:
-                    if parameter["required"] and parameter not in positional[:positional_supplied] and parameter["name"] not in supplied_keywords:
+                    keyword_fills = parameter["kind"] != "positional_only" and parameter["name"] in supplied_keywords
+                    if parameter["required"] and parameter not in positional[:positional_supplied] and not keyword_fills:
                         mismatches.append(f"missing_required_argument:{parameter['name']}")
                 for parameter in keyword_only:
                     if parameter["required"] and parameter["name"] not in supplied_keywords:
                         mismatches.append(f"missing_required_keyword:{parameter['name']}")
-                accepted = {p["name"] for p in params}
+                accepted = {p["name"] for p in params if p["kind"] != "positional_only"}
                 if not kwargs:
                     for keyword in call["keyword_names"]:
                         if keyword and keyword not in accepted:
@@ -570,7 +581,9 @@ def analyze_contracts(
         },
         "coverage": {
             "status": "partial" if config_errors or source_errors or index_data.get("coverage", {}).get("status") != "complete"
-                or any(read["dynamic"] for read in reads) else "complete",
+                or any(read["dynamic"] for read in reads)
+                or any(trace["status"] != "matched" for trace in traces)
+                or any(item["certainty"] == "unknown" for item in contract_comparisons) else "complete",
             "config_errors": sorted(config_errors, key=lambda item: item["path"]),
             "source_errors": sorted(source_errors, key=lambda item: item["path"]),
             "dynamic_configuration_reads_remain_unresolved": True,
