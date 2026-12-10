@@ -1,4 +1,6 @@
+import io
 import unittest
+from urllib.error import HTTPError
 from unittest.mock import patch
 from email.utils import format_datetime
 from datetime import datetime, timezone
@@ -9,6 +11,7 @@ from scripts.github_api import (
     rate_limit_delay_seconds,
     use_budget,
     current_budget,
+    read_response_with_rate_limit_retry,
 )
 
 
@@ -77,6 +80,47 @@ class GitHubAPIBudgetTests(unittest.TestCase):
         self.assertIsNone(
             rate_limit_delay_seconds(403, {}, "Resource not accessible by integration", now_epoch=100),
         )
+
+    def test_rate_limited_request_retries_after_retry_after(self):
+        class Response:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self):
+                return b'{"ok":true}'
+
+        error = HTTPError(
+            "https://api.github.com/test", 403, "Forbidden",
+            {"Retry-After": "7"}, io.BytesIO(b'{"message":"secondary rate limit"}'),
+        )
+        calls = []
+        def opener(request, timeout):
+            calls.append(timeout)
+            if len(calls) == 1:
+                raise error
+            return Response()
+
+        with patch("scripts.github_api.time.sleep") as sleep:
+            payload = read_response_with_rate_limit_retry(object(), timeout=10, opener=opener)
+        self.assertEqual(payload, b'{"ok":true}')
+        self.assertEqual(calls, [10, 10])
+        sleep.assert_called_once_with(7.0)
+
+    def test_rate_limit_retry_attempts_count_against_request_budget(self):
+        error = HTTPError(
+            "https://api.github.com/test", 429, "Too Many Requests",
+            {"Retry-After": "0"}, io.BytesIO(b'{"message":"rate limited"}'),
+        )
+        def opener(request, timeout):
+            raise error
+
+        budget = ScanBudget(max_requests=2, max_pages=1, max_repositories=1, max_elapsed_seconds=30)
+        with use_budget(budget), patch("scripts.github_api.time.sleep"):
+            with self.assertRaises(ScanBudgetExceeded) as raised:
+                read_response_with_rate_limit_retry(object(), timeout=10, opener=opener)
+        self.assertEqual(raised.exception.resource, "requests")
+        self.assertEqual(budget.requests, 2)
 
     def test_rate_limit_wait_is_deferred_if_it_exceeds_remaining_time(self):
         with patch("scripts.github_api.time.monotonic", side_effect=[0.0, 0.0]):
