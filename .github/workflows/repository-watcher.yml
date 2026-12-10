@@ -19,6 +19,26 @@ on:
         description: Optional comma-separated allowlist (owner/repository); blank scans public owned repositories
         required: false
         type: string
+      max_requests:
+        description: Maximum GitHub API request attempts for this scan
+        required: false
+        default: 1200
+        type: number
+      max_pages:
+        description: Maximum total collection pages for this scan
+        required: false
+        default: 400
+        type: number
+      max_repositories:
+        description: Maximum repositories to scan
+        required: false
+        default: 50
+        type: number
+      max_elapsed_seconds:
+        description: Maximum collection time in seconds
+        required: false
+        default: 540
+        type: number
 
 concurrency:
   group: repository-watcher
@@ -62,12 +82,20 @@ jobs:
           OWNER: ${{ github.event.inputs.owner || '1HazyOne707' }}
           LOOKBACK_HOURS: ${{ github.event.inputs.lookback_hours || '24' }}
           SELECTED_REPOSITORIES: ${{ github.event.inputs.repositories || vars.WATCHED_REPOSITORIES || '' }}
+          MAX_REQUESTS: ${{ github.event.inputs.max_requests || vars.WATCHER_MAX_REQUESTS || '1200' }}
+          MAX_PAGES: ${{ github.event.inputs.max_pages || vars.WATCHER_MAX_PAGES || '400' }}
+          MAX_REPOSITORIES: ${{ github.event.inputs.max_repositories || vars.WATCHER_MAX_REPOSITORIES || '50' }}
+          MAX_ELAPSED_SECONDS: ${{ github.event.inputs.max_elapsed_seconds || vars.WATCHER_MAX_ELAPSED_SECONDS || '540' }}
         run: |
           python -m scripts.watch_repositories \
             --owner "$OWNER" \
             --lookback-hours "$LOOKBACK_HOURS" \
             --state-file "$RUNNER_TEMP/watcher-state.json" \
             --output-dir watcher-report \
+            --max-requests "$MAX_REQUESTS" \
+            --max-pages "$MAX_PAGES" \
+            --max-repositories "$MAX_REPOSITORIES" \
+            --max-elapsed-seconds "$MAX_ELAPSED_SECONDS" \
             ${SELECTED_REPOSITORIES:+--repositories "$SELECTED_REPOSITORIES"}
 
       - name: Add report to workflow summary
