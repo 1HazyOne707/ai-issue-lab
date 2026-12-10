@@ -86,6 +86,10 @@ The deterministic contract analyzer inventories supported configuration sources,
 
 See [the configuration and interface contract](docs/config-contracts.md) for supported formats, CLI usage, provenance, and limitations.
 
+### Cross-repository Engineering Dashboard
+
+A manual, read-only dashboard aggregates open issues, open pull requests, recent CI state, and typed findings from watcher artifacts. It requires an explicit public repository allowlist, reports coverage and freshness per category, and distinguishes live API data from cached or stale artifact findings. It does not discover repositories or write to target repositories. See docs/engineering-dashboard.md.
+
 ### GitHub API rate limits and scan budgets
 
 The Repository Watcher and Issue Analyzer use configurable request, page, repository, and elapsed-time budgets. Primary and secondary GitHub rate limits honor Retry-After/reset guidance, with bounded retries. Reports expose actual budget use, partial coverage, and deferred pages or repositories. See docs/api-budgets.md.
