@@ -127,6 +127,7 @@ class EngineeringDashboardTests(unittest.TestCase):
             }],
         }
         report = {
+            "schema_version": "1.2",
             "scan_status": "complete",
             "events": [{
                 "repository": "acme/one",
@@ -161,6 +162,7 @@ class EngineeringDashboardTests(unittest.TestCase):
 
     def test_unsupported_finding_bundle_schema_is_not_silently_interpreted(self):
         report = {
+            "schema_version": "1.2",
             "scan_status": "complete",
             "events": [{
                 "repository": "acme/one",
