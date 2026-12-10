@@ -451,6 +451,7 @@ def build_change_impact(
             "direct_dependent_modules": direct_modules,
             "transitive_candidate_modules": sorted(set(transitive_modules) | transitive_call_modules),
             "direct_symbol_callers": direct_callers,
+            "transitive_candidate_callers": transitive_candidate_callers,
             "unknown_call_sites": unknown_calls,
             "test_impact": {
                 "status": "available" if test_relationships is not None else "not_available",
