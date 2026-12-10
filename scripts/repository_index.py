@@ -6,6 +6,7 @@ Static call links are candidates, not proof of runtime dispatch.
 from __future__ import annotations
 
 import ast
+import copy
 import argparse
 import hashlib
 import json
@@ -14,7 +15,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = "1.1"
+SCHEMA_VERSION = "1.2"
 IGNORED_DIRECTORIES = {
     ".git", ".hg", ".svn", ".venv", "venv", "env", "__pycache__",
     ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".nox",
@@ -77,6 +78,25 @@ class _FileVisitor(ast.NodeVisitor):
         line = int(getattr(node, "lineno", 1))
         end_line = int(getattr(node, "end_lineno", line) or line)
         qualified = ".".join([scope[1] for scope in self.scopes] + [name])
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            signature_shape = f"({ast.unparse(node.args)})"
+            if node.returns is not None:
+                signature_shape += f" -> {ast.unparse(node.returns)}"
+            signature = f"{name}{signature_shape}"
+        elif isinstance(node, ast.ClassDef):
+            bases = ", ".join(ast.unparse(base) for base in node.bases)
+            signature_shape = f"({bases})" if bases else "()"
+            signature = f"class {name}{signature_shape}"
+        else:
+            signature_shape = kind
+            signature = name
+        normalized = copy.deepcopy(node)
+        if hasattr(normalized, "name"):
+            normalized.name = "<symbol>"
+        definition_fingerprint = hashlib.sha256(
+            ast.dump(normalized, include_attributes=False).encode("utf-8")
+        ).hexdigest()
+        signature_fingerprint = hashlib.sha256(signature_shape.encode("utf-8")).hexdigest()
         record = {
             "id": _stable_id(self.path, qualified, kind, line),
             "module": self.module,
@@ -84,8 +104,12 @@ class _FileVisitor(ast.NodeVisitor):
             "kind": kind,
             "name": name,
             "qualified_name": qualified,
+            "parent_qualified_name": ".".join(scope[1] for scope in self.scopes),
             "line": line,
             "end_line": end_line,
+            "signature": signature,
+            "signature_fingerprint": signature_fingerprint,
+            "definition_fingerprint": definition_fingerprint,
         }
         self.symbols.append(record)
         self.scopes.append((kind, name, line, end_line))
@@ -175,6 +199,8 @@ def index_repository(
     max_files: int = DEFAULT_MAX_FILES,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
+    repository_id: str | None = None,
+    revision: str | None = None,
 ) -> dict[str, Any]:
     """Return a deterministic index; no target code is imported or executed."""
     root = Path(repository_root).resolve(strict=True)
@@ -182,6 +208,8 @@ def index_repository(
         raise ValueError("repository_root must be a directory")
     if min(max_files, max_file_bytes, max_total_bytes) < 1:
         raise ValueError("all resource limits must be positive")
+    if bool(repository_id) != bool(revision):
+        raise ValueError("repository_id and revision must be supplied together")
 
     paths, omitted_files = _walk_python_files(root, max_files)
     modules: list[dict[str, Any]] = []
@@ -314,9 +342,12 @@ def index_repository(
         omitted_files or skipped_for_total
         or any(item["status"] != "parsed" for item in file_results)
     )
+    repository_record = {"name": root.name}
+    if repository_id and revision:
+        repository_record.update({"id": repository_id, "revision": revision})
     return {
         "schema_version": SCHEMA_VERSION,
-        "repository": {"name": root.name},
+        "repository": repository_record,
         "language": "python",
         "execution": "not_executed",
         "modules": modules,
@@ -343,10 +374,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--max-files', type=int, default=DEFAULT_MAX_FILES)
     parser.add_argument('--max-file-bytes', type=int, default=DEFAULT_MAX_FILE_BYTES)
     parser.add_argument('--max-total-bytes', type=int, default=DEFAULT_MAX_TOTAL_BYTES)
+    parser.add_argument('--repository-id')
+    parser.add_argument('--revision')
     parser.add_argument('--output', type=Path)
     args = parser.parse_args(argv)
     try:
-        result = index_repository(args.repository_root, max_files=args.max_files, max_file_bytes=args.max_file_bytes, max_total_bytes=args.max_total_bytes)
+        result = index_repository(
+            args.repository_root, max_files=args.max_files,
+            max_file_bytes=args.max_file_bytes, max_total_bytes=args.max_total_bytes,
+            repository_id=args.repository_id, revision=args.revision,
+        )
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     rendered = json.dumps(result, indent=2, sort_keys=True) + '\n'

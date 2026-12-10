@@ -50,11 +50,17 @@ The initial watcher publishes reports and workflow summaries; it does not yet se
 
 ### Python repository index and dependency graph
 
-The deterministic Python repository index parses source with the standard-library AST and never imports or executes target modules. It records modules, definitions, imports, static call candidates, source locations, unresolved/ambiguous outcomes, and partial-coverage/resource-limit metadata.
+The deterministic Python repository index parses source with the standard-library AST and never imports or executes target modules. Schema 1.2 records modules, definitions, imports, static call candidates, source locations, unresolved/ambiguous outcomes, partial-coverage/resource-limit metadata, and normalized definition/signature fingerprints for revision comparison. Supply `--repository-id` and `--revision` together to embed exact snapshot identity.
 
 The module graph consumes that versioned index and records repository-local module/package dependencies, standard-library and explicitly identified third-party imports, unresolved/ambiguous edges, namespace packages, dependency cycles, and direct/transitive dependency and reverse-dependency sets. It can compare graph snapshots from two revisions and report candidate impact modules. Repository identity and revision are explicit inputs; unknown imports and unsupported patterns remain visible as incomplete coverage.
 
 See [the module graph contract](docs/module-graph.md) for the schema, CLI examples, and supported/unsupported cases. This is static evidence, not runtime dependency proof.
+
+### Revision-aware change-impact analysis
+
+The revision-paired analyzer compares two exact repository-index snapshots, classifies symbol additions/removals/changes and unique rename/relocation candidates, and traces direct/transitive candidate impact through module dependencies and indexed call chains. Missing revisions, ambiguous references, and incomplete indexes remain explicit. Test impact is included only when a symbol-to-test relationship source is supplied.
+
+See [the change-impact contract](docs/change-impact.md) for snapshot generation, CLI usage, and limitations.
 
 ### Python control-flow analysis
 

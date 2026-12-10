@@ -8,7 +8,10 @@ imported or executed.
 ## Build a data-flow graph
 
 ```bash
-python -m scripts.repository_index . --output /tmp/python-index.json
+python -m scripts.repository_index . \
+  --repository-id owner/repository \
+  --revision <git-commit-sha> \
+  --output /tmp/python-index.json
 python -m scripts.data_flow /tmp/python-index.json . \
   --repository-id owner/repository \
   --revision <git-commit-sha> \

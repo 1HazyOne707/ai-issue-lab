@@ -7,7 +7,10 @@ function bodies with Python's AST. It never imports or executes target modules.
 ## Build control-flow graphs
 
 ```bash
-python -m scripts.repository_index . --output /tmp/python-index.json
+python -m scripts.repository_index . \
+  --repository-id owner/repository \
+  --revision <git-commit-sha> \
+  --output /tmp/python-index.json
 python -m scripts.control_flow /tmp/python-index.json . \
   --repository-id owner/repository \
   --revision <git-commit-sha> \

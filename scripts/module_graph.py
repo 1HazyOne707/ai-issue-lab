@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = "1.0"
-SUPPORTED_INDEX_SCHEMAS = {"1.0", "1.1"}
+SUPPORTED_INDEX_SCHEMAS = {"1.0", "1.1", "1.2"}
 
 
 def _stable_id(kind: str, name: str, path: str) -> str:

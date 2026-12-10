@@ -14,6 +14,28 @@ class RepositoryIndexTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(source, encoding='utf-8')
 
+    def test_symbol_records_include_revision_comparison_fingerprints(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.write(root, "sample.py", "def convert(value: int) -> str:\n    return str(value)\n")
+            result = index_repository(root)
+        symbol = next(item for item in result["symbols"] if item["name"] == "convert")
+        self.assertEqual(result["schema_version"], "1.2")
+        self.assertIn("value: int", symbol["signature"])
+        self.assertTrue(symbol["signature_fingerprint"])
+        self.assertEqual(len(symbol["definition_fingerprint"]), 64)
+        self.assertIn("parent_qualified_name", symbol)
+
+    def test_index_can_embed_exact_repository_revision_identity(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.write(root, "sample.py", "def f(): return 1\n")
+            result = index_repository(root, repository_id="owner/repo", revision="commit-sha")
+            self.assertEqual(result["repository"]["id"], "owner/repo")
+            self.assertEqual(result["repository"]["revision"], "commit-sha")
+            with self.assertRaises(ValueError):
+                index_repository(root, repository_id="owner/repo")
+
     def test_cross_file_relative_import_alias_resolves(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
