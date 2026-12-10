@@ -30,6 +30,7 @@ class EngineeringDashboardTests(unittest.TestCase):
             collected_at="2026-12-10T00:00:00Z",
             source_timestamp="2026-12-01T00:00:00Z",
             item_count=1,
+            now=datetime(2026, 12, 10, tzinfo=timezone.utc),
         )
         self.assertEqual(record["freshness"]["status"], "live")
         self.assertEqual(record["freshness"]["source_age_hours"], 216)
@@ -42,6 +43,7 @@ class EngineeringDashboardTests(unittest.TestCase):
             source_timestamp="2026-12-08T00:00:00Z",
             item_count=1,
             stale_after_hours=24,
+            now=datetime(2026, 12, 10, tzinfo=timezone.utc),
         )
         self.assertEqual(record["freshness"]["status"], "stale")
         self.assertEqual(record["freshness"]["source_age_hours"], 48)
