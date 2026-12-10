@@ -73,7 +73,7 @@ class ConfigContractTests(unittest.TestCase):
         })
         definitions = result["configuration"]["definitions"]
         self.assertTrue(any(item["source"] == "python_literal" and item["key"] == "CONFIG.service.timeout" for item in definitions))
-        self.assertTrue(any(item["source"] == "python_literal" and item["key"] == "CONFIG.service.timeout" for item in result["configuration"]["reads"]))
+        self.assertTrue(any(item["source"] == "python_literal" and item["key"] == "service.timeout" for item in result["configuration"]["reads"]))
 
     def test_configparser_reads_ini_file_keys(self):
         result = self.analyze({
