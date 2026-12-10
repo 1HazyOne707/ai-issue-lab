@@ -6,8 +6,11 @@ Static call links are candidates, not proof of runtime dispatch.
 from __future__ import annotations
 
 import ast
+import argparse
 import hashlib
+import json
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +22,7 @@ IGNORED_DIRECTORIES = {
 }
 DEFAULT_MAX_FILES = 1000
 DEFAULT_MAX_FILE_BYTES = 512 * 1024
-DEFAULT_MAX_TOTAL_BYTES = 20 *  1024 * 1024
+DEFAULT_MAX_TOTAL_BYTES = 20 * 1024 * 1024
 
 
 def _module_name(relative: Path) -> str:
@@ -331,3 +334,27 @@ def index_repository(
             "max_total_bytes": max_total_bytes,
         },
     }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description='Build a deterministic, read-only Python repository index.')
+    parser.add_argument('repository_root', type=Path)
+    parser.add_argument('--max-files', type=int, default=DEFAULT_MAX_FILES)
+    parser.add_argument('--max-file-bytes', type=int, default=DEFAULT_MAX_FILE_BYTES)
+    parser.add_argument('--max-total-bytes', type=int, default=DEFAULT_MAX_TOTAL_BYTES)
+    parser.add_argument('--output', type=Path)
+    args = parser.parse_args(argv)
+    try:
+        result = index_repository(args.repository_root, max_files=args.max_files, max_file_bytes=args.max_file_bytes, max_total_bytes=args.max_total_bytes)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    rendered = json.dumps(result, indent=2, sort_keys=True) + '\n'
+    if args.output:
+        args.output.write_text(rendered, encoding='utf-8')
+    else:
+        sys.stdout.write(rendered)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
