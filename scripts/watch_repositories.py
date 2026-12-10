@@ -348,6 +348,9 @@ def fetch_test_candidates(
     full_name: str, token: str, ref_sha: str, changed_files: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Locate convention-matched Python tests from the repository tree at a commit."""
+    budget = current_budget()
+    if budget is not None:
+        budget.consume_page()
     payload = request_json(
         f"/repos/{full_name}/git/trees/{quote(ref_sha, safe='')}", token,
         {"recursive": 1},
@@ -404,6 +407,9 @@ def fetch_test_candidates(
 def fetch_previous_successful_run(
     full_name: str, token: str, failed_run: dict[str, Any],
 ) -> dict[str, Any] | None:
+    budget = current_budget()
+    if budget is not None:
+        budget.consume_page()
     workflow_id = failed_run.get("workflow_id")
     branch = failed_run.get("head_branch")
     failed_created = parse_time(failed_run.get("created_at"), utc_now())
