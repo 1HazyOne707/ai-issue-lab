@@ -23,6 +23,12 @@ on:
       - 'scripts/build_pr_review_packet.py'
       - 'tests/test_build_pr_review_packet.py'
       - 'README.md'
+      - 'scripts/repository_index.py'
+      - 'tests/test_repository_index.py'
+      - '.github/workflows/repository-index.yml'
+      - 'scripts/repository_index.py'
+      - 'tests/test_repository_index.py'
+      - '.github/workflows/repository-index.yml'
   pull_request:
     paths:
       - '.github/workflows/pr-review-packet.yml'
