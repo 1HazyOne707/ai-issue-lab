@@ -443,6 +443,7 @@ def fetch_previous_successful_run(
                 "run_id": previous.get("id"), "created_at": previous.get("created_at"),
                 "head_sha": previous.get("head_sha"), "head_branch": previous.get("head_branch"),
                 "url": previous.get("html_url"), "conclusion": previous.get("conclusion"),
+                "pages_searched": page,
             }
         if len(page_runs) < PAGE_SIZE:
             return None
@@ -669,7 +670,9 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
         "conclusion": run.get("conclusion"), "branch": run.get("head_branch"),
         "head_sha": run.get("head_sha"), "created_at": run.get("created_at"),
         "run_url": run.get("html_url"), "failed_jobs": [], "log_excerpts": [],
-        "previous_successful_run": None, "evidence_errors": [],
+        "jobs_next_page": None, "jobs_pages_collected": None,
+        "previous_successful_run": None, "previous_successful_run_search": {"status": "not_attempted"},
+        "evidence_errors": [],
     }
     try:
         jobs = fetch_workflow_jobs(full_name, int(run_id), token)
@@ -714,6 +717,9 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
         )
     except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred, ValueError, TypeError) as exc:
         partial_jobs = exc.partial_items if isinstance(exc, ScanBudgetExceeded) else None
+        if isinstance(exc, ScanBudgetExceeded):
+            incident["jobs_next_page"] = exc.next_page
+            incident["jobs_pages_collected"] = exc.pages_collected
         if partial_jobs:
             incident["failed_jobs"] = [
                 {
@@ -744,8 +750,16 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
     incident["test_candidate_status"] = "not_attempted"
     try:
         incident["previous_successful_run"] = fetch_previous_successful_run(full_name, token, run)
-        incident["comparison_status"] = "matched" if incident["previous_successful_run"] else "no_prior_successful_run_found"
         previous = incident["previous_successful_run"]
+        if previous:
+            incident["previous_successful_run_search"] = {
+                "status": "matched", "pages_searched": previous.get("pages_searched"),
+            }
+        elif run.get("workflow_id"):
+            incident["previous_successful_run_search"] = {"status": "complete_no_match"}
+        else:
+            incident["previous_successful_run_search"] = {"status": "unavailable_missing_workflow_id"}
+        incident["comparison_status"] = "matched" if previous else "no_prior_successful_run_found"
         if previous and previous.get("head_sha") and incident.get("head_sha"):
             try:
                 incident["commit_comparison"] = fetch_commit_comparison(
@@ -802,6 +816,13 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
     except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred) as exc:
         incident["comparison_status"] = "failed"
         incident["commit_comparison_status"] = "not_attempted"
+        if isinstance(exc, ScanBudgetExceeded):
+            incident["previous_successful_run_search"] = {
+                "status": "partial", "next_page": exc.next_page,
+                "pages_collected": exc.pages_collected, "reason": str(exc),
+            }
+        else:
+            incident["previous_successful_run_search"] = {"status": "failed", "reason": str(exc)}
         incident["evidence_errors"].append(f"previous successful run comparison: {exc}")
 
     if incident.get("comparison_status") == "no_prior_successful_run_found":
