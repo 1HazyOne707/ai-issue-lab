@@ -667,6 +667,7 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
         ]
         incident["jobs_status"] = "retrieved"
         logs_failed = False
+        logs_deferred = False
         for job in jobs:
             if job.get("conclusion") not in FAILURE_CONCLUSIONS or not job.get("id"):
                 continue
@@ -676,13 +677,18 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
             except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred) as exc:
                 logs_failed = True
                 incident["evidence_errors"].append(f"logs for job {job.get('name')}: {exc}")
-                if isinstance(exc, ScanBudgetExceeded):
-                    incident["logs_status"] = "partial" if incident["log_excerpts"] else "deferred"
+                if isinstance(exc, (ScanBudgetExceeded, RateLimitDeferred)):
+                    logs_deferred = True
                     break
         available_logs = any(item.get("status") == "available" for item in incident["log_excerpts"])
         truncated_logs = any(item.get("status") == "truncated" for item in incident["log_excerpts"])
-        incident["logs_status"] = "retrieved" if available_logs and not truncated_logs and not logs_failed else (
-            "partial" if available_logs else "truncated" if truncated_logs else "unavailable"
+        incident["logs_status"] = (
+            "partial" if logs_deferred and incident["log_excerpts"]
+            else "deferred" if logs_deferred
+            else "retrieved" if available_logs and not truncated_logs and not logs_failed
+            else "partial" if available_logs
+            else "truncated" if truncated_logs
+            else "unavailable"
         )
     except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred, ValueError, TypeError) as exc:
         partial_jobs = exc.partial_items if isinstance(exc, ScanBudgetExceeded) else None
