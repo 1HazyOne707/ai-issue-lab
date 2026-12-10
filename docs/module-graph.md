@@ -8,7 +8,7 @@ The module graph is a deterministic, read-only analysis layer over the JSON outp
 Run from the target repository root:
 
 ```bash
-python -m scripts.repository_index . --output /tmp/python-index.json
+python -m scripts.repository_index . \\\n  --repository-id owner/repository \\\n  --revision <git-commit-sha> \\\n  --output /tmp/python-index.json
 python -m scripts.module_graph /tmp/python-index.json \
   --repository-id owner/repository \
   --revision <git-commit-sha> \
@@ -31,8 +31,8 @@ records both, along with the source index schema version and graph schema versio
 - Edges retain import kind, imported/local names, target symbol, source file and line,
   source-index resolution, graph resolution, and external classification.
 - Absolute, relative, aliased, and supported submodule imports are resolved using
-  repository index records. The index schema 1.1 records the full name in
-  `imported_name` for `import a.b`; older schema 1.0 remains readable but may have
+  repository index records. The index schema 1.2 records normalized definition/signature fingerprints and the full name in
+  `imported_name` for `import a.b`; schemas 1.0 and 1.1 remain readable but may have
   less precise dotted-import targets.
 - Duplicate module names remain ambiguous. Syntax-error modules and unresolved
   imports are not silently treated as valid local dependencies.
