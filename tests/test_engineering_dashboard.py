@@ -48,6 +48,18 @@ class EngineeringDashboardTests(unittest.TestCase):
         self.assertEqual(record["freshness"]["status"], "stale")
         self.assertEqual(record["freshness"]["source_age_hours"], 48)
 
+    def test_cached_artifact_without_timestamp_is_not_marked_fresh(self):
+        record = dashboard.coverage_record(
+            status="complete",
+            source_mode="cached_artifact",
+            collected_at="2026-12-10T00:00:00Z",
+            source_timestamp=None,
+            item_count=1,
+            now=datetime(2026, 12, 10, tzinfo=timezone.utc),
+        )
+        self.assertEqual(record["freshness"]["status"], "unknown")
+        self.assertIsNone(record["freshness"]["source_age_hours"])
+
     def test_live_issue_collection_filters_pull_requests_and_reports_coverage(self):
         payload = [
             {
