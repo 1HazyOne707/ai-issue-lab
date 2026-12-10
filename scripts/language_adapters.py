@@ -182,7 +182,7 @@ def _parse_workflow(path: str, text: str) -> dict[str, Any]:
                 continue
             current_job = {
                 "id": job_id, "name": None, "runs_on": None, "needs": [],
-                "steps": [], "path": path, "line": i, "opaque_fields": {},
+                "needs_line": None, "steps": [], "path": path, "line": i, "opaque_fields": {},
             }
             continue
 
@@ -201,6 +201,7 @@ def _parse_workflow(path: str, text: str) -> dict[str, Any]:
                 needs_pending = False
             elif key == "needs":
                 current_job["needs"] = _needs(value)
+                current_job["needs_line"] = i
                 needs_pending = not value
                 in_steps = False
             else:
@@ -229,7 +230,8 @@ def _parse_workflow(path: str, text: str) -> dict[str, Any]:
             flush_step()
             current_step = {
                 "id": None, "name": None, "uses": None, "run": None,
-                "if": None, "path": path, "line": i, "opaque_fields": {},
+                "if": None, "path": path, "line": i, "uses_line": None,
+                "run_line": None, "opaque_fields": {},
             }
             first = body[1:].strip()
             parsed = _field(first) if first else None
@@ -237,6 +239,10 @@ def _parse_workflow(path: str, text: str) -> dict[str, Any]:
                 key, value = parsed
                 if key in {"id", "name", "uses", "run", "if", "shell", "working-directory"}:
                     current_step[key.replace("-", "_")] = _scalar(value)
+                    if key == "uses":
+                        current_step["uses_line"] = i
+                    if key == "run":
+                        current_step["run_line"] = i
                     if key == "run" and value in {"|", "|-", "|+", ">", ">-", ">+"}:
                         block_indent = indent
                         block_lines = []
@@ -266,6 +272,10 @@ def _parse_workflow(path: str, text: str) -> dict[str, Any]:
             key, value = parsed
             if key in {"id", "name", "uses", "run", "if", "shell", "working-directory", "continue-on-error"}:
                 current_step[key.replace("-", "_")] = _scalar(value)
+                if key == "uses":
+                    current_step["uses_line"] = i
+                if key == "run":
+                    current_step["run_line"] = i
                 if key == "run" and value in {"|", "|-", "|+", ">", ">-", ">+"}:
                     block_indent = indent
                     block_lines = []
@@ -373,7 +383,7 @@ class GitHubActionsWorkflowAdapter:
                         "source_job_id": job["id"], "target_job_id": dependency,
                         "source_symbol_id": job["symbol_id"],
                         "resolution": "resolved" if dependency in available else "unresolved",
-                        "source_location": {"path": workflow["path"], "line": job["line"]},
+                        "source_location": {"path": workflow["path"], "line": job.get("needs_line") or job["line"]},
                     })
                     if dependency not in available:
                         unsupported.append({
@@ -390,7 +400,7 @@ class GitHubActionsWorkflowAdapter:
                             "step_symbol_id": step["symbol_id"], "uses": uses,
                             "kind": "local_action" if local else "external_action",
                             "resolution": "resolved" if resolved else "unresolved" if local else "external_reference",
-                            "source_location": {"path": workflow["path"], "line": step["line"]},
+                            "source_location": {"path": workflow["path"], "line": step.get("uses_line") or step["line"]},
                         })
                         if local and not resolved:
                             unsupported.append({
@@ -417,7 +427,7 @@ class GitHubActionsWorkflowAdapter:
                                 "step_symbol_id": step["symbol_id"], "target_path": target_path,
                                 "resolution": "resolved" if resolved else "unresolved",
                                 "certainty": "literal_command_reference",
-                                "source_location": {"path": workflow["path"], "line": step["line"]},
+                                "source_location": {"path": workflow["path"], "line": step.get("run_line") or step["line"]},
                             })
                             if not resolved:
                                 unsupported.append({
