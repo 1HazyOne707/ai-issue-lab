@@ -63,7 +63,7 @@ jobs:
           LOOKBACK_HOURS: ${{ github.event.inputs.lookback_hours || '24' }}
           SELECTED_REPOSITORIES: ${{ github.event.inputs.repositories || vars.WATCHED_REPOSITORIES || '' }}
         run: |
-          python scripts/watch_repositories.py \
+          python -m scripts.watch_repositories \
             --owner "$OWNER" \
             --lookback-hours "$LOOKBACK_HOURS" \
             --state-file "$RUNNER_TEMP/watcher-state.json" \

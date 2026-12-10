@@ -1,6 +1,8 @@
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -13,6 +15,18 @@ from scripts import watch_repositories
 
 
 class RepositoryWatcherTests(unittest.TestCase):
+    def test_workflow_module_entrypoint_imports_without_running_collection(self):
+        repository_root = Path(__file__).resolve().parents[1]
+        result = subprocess.run(
+            [sys.executable, "-m", "scripts.watch_repositories", "--help"],
+            cwd=repository_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--owner OWNER", result.stdout)
+
     def test_collection_retrieves_all_pages(self):
         first = [{"id": index} for index in range(watch_repositories.PAGE_SIZE)]
         second = [{"id": 101}]
