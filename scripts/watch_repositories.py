@@ -145,7 +145,7 @@ def fetch_workflow_jobs(full_name: str, run_id: int, token: str) -> list[dict[st
                 f"/repos/{full_name}/actions/runs/{run_id}/jobs", token,
                 {"per_page": PAGE_SIZE, "page": page},
             )
-        except ScanBudgetExceeded as exc:
+        except (ScanBudgetExceeded, GitHubAPIError) as exc:
             exc.partial_items = jobs
             exc.next_page = page
             exc.pages_collected = page - 1
@@ -866,7 +866,7 @@ def collection(path: str, token: str, params: dict[str, Any] | None = None) -> l
                 budget.consume_page()
             query["page"] = page
             payload = request_json(path, token, query)
-        except ScanBudgetExceeded as exc:
+        except (ScanBudgetExceeded, GitHubAPIError) as exc:
             exc.partial_items = items
             exc.next_page = page
             exc.pages_collected = page - 1
@@ -982,8 +982,8 @@ def fetch_workflow_runs(full_name: str, token: str, since: datetime) -> tuple[li
                 f"/repos/{full_name}/actions/runs", token,
                 {"per_page": PAGE_SIZE, "page": page},
             )
-        except ScanBudgetExceeded as exc:
-            warnings.append(f"workflow run coverage deferred at page {page}: {exc}")
+        except (ScanBudgetExceeded, GitHubAPIError) as exc:
+            warnings.append(f"workflow run coverage incomplete at page {page}: {exc}")
             exc.partial_items = runs
             exc.next_page = page
             exc.pages_collected = page - 1
@@ -1115,6 +1115,13 @@ def scan_repository(
         except (GitHubAPIError, RateLimitDeferred, OSError, ValueError) as exc:
             complete = False
             errors.append(f"{label}: {exc}")
+            partial_items = getattr(exc, "partial_items", None)
+            if partial_items is not None:
+                warnings.append(
+                    f"{label}: partial coverage; {len(partial_items)} item(s) collected, "
+                    f"next page {getattr(exc, 'next_page', None) or 'unknown'} deferred"
+                )
+                return partial_items
             return None
 
     issue_items = attempt(
