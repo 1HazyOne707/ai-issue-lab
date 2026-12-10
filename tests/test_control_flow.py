@@ -160,6 +160,54 @@ class ControlFlowTests(unittest.TestCase):
         self.assertEqual(result["coverage"]["source_index_status"], "partial")
         self.assertEqual(result["functions"], [])
 
+    def test_every_edge_has_source_and_target_provenance(self):
+        result = self.analyze(
+            "def choose(flag):\n"
+            "    if flag:\n"
+            "        return 1\n"
+            "    return 0\n"
+        )
+        cfg = self.function(result, "choose")
+        for edge in cfg["edges"]:
+            self.assertEqual(edge["source_location"]["path"], "sample.py")
+            self.assertEqual(edge["target_source_location"]["path"], "sample.py")
+            self.assertGreaterEqual(edge["source_location"]["line"], 1)
+            self.assertGreaterEqual(edge["target_source_location"]["line"], 1)
+
+    def test_assert_is_an_explicit_condition_with_failure_path(self):
+        result = self.analyze(
+            "def ensure(value):\n"
+            "    assert value, 'missing'\n"
+            "    return value\n"
+        )
+        cfg = self.function(result, "ensure")
+        self.assertIn("assert_condition", [n["kind"] for n in cfg["nodes"]])
+        self.assertTrue(any(e["kind"] == "assert_pass" for e in cfg["edges"]))
+        self.assertTrue(any(e["kind"] == "assertion_error_unhandled" for e in cfg["edges"]))
+
+    def test_exception_group_syntax_is_explicitly_unsupported(self):
+        result = self.analyze(
+            "def grouped():\n"
+            "    try:\n"
+            "        work()\n"
+            "    except* ValueError:\n"
+            "        recover()\n"
+        )
+        cfg = self.function(result, "grouped")
+        self.assertEqual(cfg["coverage"]["status"], "partial")
+        self.assertIn("TryStar", [item["kind"] for item in cfg["coverage"]["unsupported_constructs"]])
+
+    def test_unrecognized_ast_statement_is_marked_unsupported(self):
+        result = self.analyze(
+            "def typed():\n"
+            "    type Alias = int\n"
+            "    return 1\n"
+        )
+        cfg = self.function(result, "typed")
+        self.assertEqual(cfg["coverage"]["status"], "partial")
+        self.assertIn("unsupported_statement", [n["kind"] for n in cfg["nodes"]])
+        self.assertIn("TypeAlias", [item.get("node_type") for item in cfg["coverage"]["unsupported_constructs"]])
+
     def test_repository_and_revision_are_required(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
