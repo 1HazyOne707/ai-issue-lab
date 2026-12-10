@@ -59,7 +59,7 @@ For a failed Actions run, the watcher now attempts to:
 5. Parse referenced Python source with the standard-library AST to report enclosing classes/functions, imports, and calls in the innermost scope. Parsing is syntax-only; target code is never imported or executed.
 6. Search the failed commit's repository tree for Python test files matching changed module filenames, and list those candidates without executing them.
 
-This is evidence collection and deterministic Python source inspection, not an autonomous repair agent. The project currently has no configured language-model runtime: it does not generate patches, execute tests from monitored repositories, or open repair pull requests. Those capabilities require a separately designed execution boundary and explicit model/runtime configuration. The watcher records unavailable or partial evidence instead of treating it as a diagnosis.
+This is evidence collection and deterministic Python source inspection, not an autonomous repair agent. Further capabilities must be built as independently validated deterministic skills using inspectable source, tests, runtime evidence, explicit rules, and structured knowledge. No LLM, chatbot, model provider, or model-backed reasoning service is part of the architecture. The watcher records unavailable or partial evidence instead of treating it as a diagnosis.
 
 ## Run an issue analysis
 
@@ -98,11 +98,9 @@ The **PR Review Evidence Packet** workflow is available under **Actions → PR R
 
 The workflow uploads JSON and Markdown evidence artifacts and adds the Markdown packet to the Actions run summary. The collector is read-only: it does not check out or execute contributor code, run target-repository tests, post comments or reviews, approve, request changes, or merge.
 
-### Optional semantic review
+### Evidence packet boundary
 
-The manual workflow can send the collected packet to the Codex-Garden Software Engineering Agent API for a model-backed review. Add the GitHub Actions secrets `TESS_AGENT_API_URL` (the deployed chatbot base URL) and `TESS_AGENT_API_KEY` (the matching bearer key), then enable **semantic_review** when dispatching the workflow. If Vercel Deployment Protection/SSO is enabled for that URL, also add `VERCEL_AUTOMATION_BYPASS_SECRET`; the client sends it only as Vercel's protection-bypass header. The review JSON and Markdown are included in the same downloadable artifact and workflow summary.
-
-The review returns evidence-linked findings, acceptance-criterion assessments, positive observations, and verification gaps. It treats repository content as untrusted, validates cited evidence IDs, and reports incomplete or unavailable analysis as partial. It does not post GitHub reviews/comments, approve, request changes, run contributor code, create branches, or merge. Semantic review is opt-in; packet collection remains usable without the API secrets.
+The PR Review Evidence Packet workflow is a deterministic, read-only collector. It gathers source-linked PR metadata, changed-file patches where available, commits, linked issues, CI results, reviews, and discussion. It does not send the packet to a chatbot, LLM, external reasoning API, or model provider, and it does not generate a semantic verdict. Any future analysis capability must be implemented as a separate deterministic skill with an inspectable contract, provenance, explicit limitations, and behavioral validation before it can be used by Tess.
 
 The packet marks collection gaps rather than presenting incomplete evidence as complete. GitHub's pull-request-files API is capped at 300 files; GitHub may omit patches for binary or oversized files. The combined commit-status endpoint reports the latest status per context, not the complete status-event history. Only explicit closing-keyword references in the PR body are resolved; bare issue numbers are not treated as linked requirements.
 
