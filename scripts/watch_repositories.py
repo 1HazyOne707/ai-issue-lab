@@ -407,35 +407,51 @@ def fetch_test_candidates(
 def fetch_previous_successful_run(
     full_name: str, token: str, failed_run: dict[str, Any],
 ) -> dict[str, Any] | None:
-    budget = current_budget()
-    if budget is not None:
-        budget.consume_page()
+    """Find the nearest earlier success on the same workflow and branch within the page budget."""
     workflow_id = failed_run.get("workflow_id")
     branch = failed_run.get("head_branch")
     failed_created = parse_time(failed_run.get("created_at"), utc_now())
     if not workflow_id:
         return None
-    payload = request_json(
-        f"/repos/{full_name}/actions/workflows/{workflow_id}/runs", token,
-        {"branch": branch, "status": "success", "per_page": PAGE_SIZE},
+    budget = current_budget()
+    max_pages = budget.max_pages if budget is not None else 100
+    for page in range(1, max_pages + 1):
+        try:
+            if budget is not None:
+                budget.consume_page()
+            payload = request_json(
+                f"/repos/{full_name}/actions/workflows/{workflow_id}/runs", token,
+                {"branch": branch, "status": "success", "per_page": PAGE_SIZE, "page": page},
+            )
+        except ScanBudgetExceeded as exc:
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            raise
+        if not isinstance(payload, dict) or not isinstance(payload.get("workflow_runs"), list):
+            raise GitHubAPIError("previous successful workflow runs response is missing workflow_runs array")
+        page_runs = [run for run in payload["workflow_runs"] if isinstance(run, dict)]
+        candidates = [
+            run for run in page_runs
+            if run.get("conclusion") == "success"
+            and run.get("id") != failed_run.get("id")
+            and (not branch or run.get("head_branch") == branch)
+            and parse_time(run.get("created_at"), failed_created) < failed_created
+        ]
+        if candidates:
+            previous = max(candidates, key=lambda run: parse_time(run.get("created_at"), failed_created))
+            return {
+                "run_id": previous.get("id"), "created_at": previous.get("created_at"),
+                "head_sha": previous.get("head_sha"), "head_branch": previous.get("head_branch"),
+                "url": previous.get("html_url"), "conclusion": previous.get("conclusion"),
+            }
+        if len(page_runs) < PAGE_SIZE:
+            return None
+    if budget is not None:
+        budget.exhausted_reason = budget.exhausted_reason or "pages"
+    raise ScanBudgetExceeded(
+        f"previous successful run search reached the {max_pages}-page limit without covering earlier history",
+        resource="pages", next_page=max_pages + 1, pages_collected=max_pages,
     )
-    if not isinstance(payload, dict) or not isinstance(payload.get("workflow_runs"), list):
-        raise GitHubAPIError("previous successful workflow runs response is missing workflow_runs array")
-    candidates = [
-        run for run in payload["workflow_runs"] if isinstance(run, dict)
-        and run.get("conclusion") == "success"
-        and run.get("id") != failed_run.get("id")
-        and parse_time(run.get("created_at"), failed_created) < failed_created
-    ]
-    if not candidates:
-        return None
-    previous = max(candidates, key=lambda run: parse_time(run.get("created_at"), failed_created))
-    return {
-        "run_id": previous.get("id"), "created_at": previous.get("created_at"),
-        "head_sha": previous.get("head_sha"), "head_branch": previous.get("head_branch"),
-        "url": previous.get("html_url"), "conclusion": previous.get("conclusion"),
-    }
-
 
 def fetch_commit_comparison(
     full_name: str, token: str, base_sha: str, head_sha: str,
@@ -786,13 +802,13 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
         incident["commit_comparison_status"] = "not_attempted"
         incident["evidence_errors"].append(f"previous successful run comparison: {exc}")
 
-    if not incident.get("previous_successful_run"):
+    if incident.get("comparison_status") == "no_prior_successful_run_found":
         incident["regression_attribution_status"] = "insufficient_history_no_prior_successful_run"
         incident["regression_file_candidates"] = {
             "status": "insufficient_history", "ranked_candidates": [],
             "unranked_changed_files": [], "causality_established": False,
         }
-    elif not isinstance(incident.get("commit_comparison"), dict):
+    elif not incident.get("previous_successful_run") or not isinstance(incident.get("commit_comparison"), dict):
         incident["regression_attribution_status"] = "unavailable_commit_comparison"
         incident["regression_file_candidates"] = {
             "status": "comparison_unavailable", "ranked_candidates": [],
