@@ -160,6 +160,53 @@ class EngineeringDashboardTests(unittest.TestCase):
         self.assertEqual(metadata["coverage_status"], "complete")
         self.assertEqual(metadata["freshness_status"], "stale")
 
+    def test_agent_findings_category_reads_latest_watcher_artifact_as_cached_data(self):
+        bundle = {
+            "schema_version": "1.0",
+            "evidence": [],
+            "observations": [{
+                "finding_id": "finding_1",
+                "finding_type": "observation",
+                "claim": "A failed workflow run was observed.",
+                "confidence": {"level": "high", "basis": "workflow run metadata"},
+                "evidence_refs": ["ev_1"],
+                "limitations": [],
+            }],
+            "interpretations": [],
+            "recommendations": [],
+            "evaluations": [{
+                "finding_id": "finding_1",
+                "status": "supported",
+                "causality_established": False,
+            }],
+        }
+        report = {
+            "schema_version": "1.2",
+            "scan_status": "complete",
+            "events": [{
+                "repository": "acme/one",
+                "url": "https://github.com/acme/one/actions/runs/10",
+                "summary": {"incident": {"finding_bundle": bundle}},
+            }],
+        }
+        buffer = BytesIO()
+        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("watch-report.json", json.dumps(report))
+        artifact = {
+            "id": 5,
+            "name": "repository-activity-5",
+            "created_at": dashboard.utc_now().isoformat(),
+            "workflow_run": {"id": 5},
+        }
+        with patch.object(dashboard, "find_latest_watcher_artifact", return_value=artifact), patch.object(
+            dashboard, "request_bytes", return_value=buffer.getvalue(),
+        ):
+            result = dashboard.collect_agent_findings("acme/one", "token", 24)
+        self.assertEqual(result["coverage"]["status"], "complete")
+        self.assertEqual(result["freshness"]["source_mode"], "cached_artifact")
+        self.assertEqual(result["freshness"]["status"], "cached_fresh")
+        self.assertEqual(result["items"][0]["finding_id"], "finding_1")
+
     def test_unsupported_finding_bundle_schema_is_not_silently_interpreted(self):
         report = {
             "schema_version": "1.2",
