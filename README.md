@@ -86,6 +86,10 @@ The deterministic contract analyzer inventories supported configuration sources,
 
 See [the configuration and interface contract](docs/config-contracts.md) for supported formats, CLI usage, provenance, and limitations.
 
+### GitHub API rate limits and scan budgets
+
+The Repository Watcher and Issue Analyzer use configurable request, page, repository, and elapsed-time budgets. Primary and secondary GitHub rate limits honor Retry-After/reset guidance, with bounded retries. Reports expose actual budget use, partial coverage, and deferred pages or repositories. See docs/api-budgets.md.
+
 ### Evidence provenance and typed findings
 
 The versioned evidence-record model (docs/evidence-records.md) gives source references stable IDs, provenance, collection timestamps, explicit evidence status, and typed findings. The Repository Watcher keeps direct observations separate from derived interpretations and recommendations. Confidence is ordinal with an explicit basis, not a probability. Stale, conflicting, truncated, and unavailable evidence remains visible; unsupported verified outcomes are rejected.
