@@ -17,7 +17,7 @@ from typing import Any
 from scripts.control_flow import SCHEMA_VERSION as CONTROL_FLOW_SCHEMA_VERSION, build_control_flow
 
 SCHEMA_VERSION = "1.0"
-SUPPORTED_INDEX_SCHEMAS = {"1.0", "1.1"}
+SUPPORTED_INDEX_SCHEMAS = {"1.0", "1.1", "1.2"}
 FUNCTION_KINDS = {"function", "async_function"}
 
 
