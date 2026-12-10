@@ -511,6 +511,7 @@ def extract_typed_findings(
     bundle_count = 0
     unsupported_bundle_count = 0
     invalid_bundle_count = 0
+    invalid_finding_count = 0
     for event in report.get("events", []):
         if not isinstance(event, dict) or str(event.get("repository", "")).casefold() != repository.casefold():
             continue
@@ -554,13 +555,20 @@ def extract_typed_findings(
                     or not isinstance(finding.get("claim"), str)
                     or finding.get("finding_type") not in accepted_types
                 ):
+                    invalid_finding_count += 1
                     continue
-                confidence = finding.get("confidence") if isinstance(finding.get("confidence"), dict) else {}
+                confidence = finding.get("confidence")
                 refs = finding.get("evidence_refs", [])
                 limitations = finding.get("limitations", [])
-                if not isinstance(refs, list) or any(not isinstance(ref, str) for ref in refs):
-                    continue
-                if not isinstance(limitations, list) or any(not isinstance(item, str) for item in limitations):
+                if (
+                    not isinstance(confidence, dict)
+                    or not isinstance(confidence.get("level"), str)
+                    or not isinstance(refs, list)
+                    or any(not isinstance(ref, str) or ref not in evidence_by_id for ref in refs)
+                    or not isinstance(limitations, list)
+                    or any(not isinstance(item, str) for item in limitations)
+                ):
+                    invalid_finding_count += 1
                     continue
                 evaluation = evaluations.get(finding["finding_id"], {})
                 evidence_links = []
@@ -612,11 +620,14 @@ def extract_typed_findings(
             else "invalid_bundle" if invalid_bundle_count
             else "no_typed_findings"
         )
+    elif invalid_finding_count:
+        coverage_status = "partial_invalid_records" if findings else "invalid_bundle"
     return findings, {
         "coverage_status": coverage_status,
         "bundle_count": bundle_count,
         "unsupported_bundle_count": unsupported_bundle_count,
         "invalid_bundle_count": invalid_bundle_count,
+        "invalid_finding_count": invalid_finding_count,
         "finding_count": len(findings),
         "source_mode": "cached_artifact",
         "artifact_created_at": created_at,
@@ -751,7 +762,7 @@ def collect_repository(
         },
         "status": "partial" if any(
             item["coverage"]["status"] in {
-                "partial", "unavailable", "deferred", "not_found", "unsupported_schema", "invalid_bundle", "unknown",
+                "partial", "unavailable", "deferred", "not_found", "unsupported_schema", "invalid_bundle", "partial_invalid_records", "unknown",
             } or item["freshness"]["status"] == "stale"
             for item in categories.values()
         ) else "complete",
