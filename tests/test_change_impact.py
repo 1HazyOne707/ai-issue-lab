@@ -79,22 +79,38 @@ class ChangeImpactTests(unittest.TestCase):
     def test_direct_and_transitive_impact_handles_dependency_cycles(self):
         old = symbol("old-core", "core", "core.py", "transform", fingerprint="old")
         new = symbol("new-core", "core", "core.py", "transform", fingerprint="new")
+        app_run = symbol("app-run", "app", "app.py", "run", fingerprint="app-stable")
+        service_serve = symbol("service-serve", "service", "service.py", "serve", fingerprint="service-stable")
         before = index(
-            [old],
-            calls=[{
-                "path": "app.py", "module": "app", "caller": "run",
-                "line": 8, "expression": "transform", "resolution": "resolved",
-                "candidate_symbol_ids": ["old-core"],
-            }],
+            [old, app_run, service_serve],
+            calls=[
+                {
+                    "path": "app.py", "module": "app", "caller": "run",
+                    "line": 8, "expression": "transform", "resolution": "resolved",
+                    "candidate_symbol_ids": ["old-core"],
+                },
+                {
+                    "path": "service.py", "module": "service", "caller": "serve",
+                    "line": 5, "expression": "run", "resolution": "resolved",
+                    "candidate_symbol_ids": ["app-run"],
+                },
+            ],
             files=[{"path": "core.py"}, {"path": "app.py"}, {"path": "service.py"}],
         )
         after = index(
-            [new],
-            calls=[{
-                "path": "app.py", "module": "app", "caller": "run",
-                "line": 8, "expression": "transform", "resolution": "ambiguous",
-                "candidate_symbol_ids": ["new-core", "other-candidate"],
-            }],
+            [new, app_run, service_serve],
+            calls=[
+                {
+                    "path": "app.py", "module": "app", "caller": "run",
+                    "line": 8, "expression": "transform", "resolution": "ambiguous",
+                    "candidate_symbol_ids": ["new-core", "other-candidate"],
+                },
+                {
+                    "path": "service.py", "module": "service", "caller": "serve",
+                    "line": 5, "expression": "run", "resolution": "resolved",
+                    "candidate_symbol_ids": ["app-run"],
+                },
+            ],
             files=[{"path": "core.py"}, {"path": "app.py"}, {"path": "service.py"}],
         )
         edges = [
@@ -112,6 +128,10 @@ class ChangeImpactTests(unittest.TestCase):
         self.assertEqual(result["impact"]["direct_dependent_modules"], ["app"])
         self.assertEqual(result["impact"]["transitive_candidate_modules"], ["service"])
         self.assertEqual(len(result["impact"]["direct_symbol_callers"]), 2)
+        self.assertEqual(
+            [item["qualified_name"] for item in result["impact"]["transitive_candidate_callers"]],
+            ["serve"],
+        )
         self.assertEqual(result["impact"]["test_impact"]["tests"][0]["test_path"], "tests/test_core.py")
         self.assertTrue(result["coverage"]["impact_is_candidate_not_proof"])
 
