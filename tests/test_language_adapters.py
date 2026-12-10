@@ -74,6 +74,7 @@ class LanguageAdapterTests(unittest.TestCase):
         reference = workflow["local_python_script_references"][0]
         self.assertEqual(reference["target_path"], "scripts/analyze.py")
         self.assertEqual(reference["resolution"], "resolved")
+        self.assertGreaterEqual(len(workflow["local_python_script_references"]), 2)
         self.assertEqual(result["cross_language_edges"][0]["kind"], "workflow_step_invokes_python_file")
 
     def test_unsupported_yaml_construct_is_explicit_and_isolated(self):
@@ -140,6 +141,7 @@ class LanguageAdapterTests(unittest.TestCase):
         result = build_multilanguage_index(root, repository_id="owner/repo", revision="fixture-revision")
         workflow = result["languages"]["github_actions_workflow_yaml"]
         self.assertGreaterEqual(len(workflow["workflows"]), 5)
+        self.assertEqual(workflow["coverage"]["status"], "complete", workflow["unsupported"])
         self.assertIn("python", result["coverage"]["language_status"])
         self.assertIn("github_actions_workflow_yaml", result["coverage"]["language_status"])
         targets = {item["target_path"] for item in workflow["local_python_script_references"]}
