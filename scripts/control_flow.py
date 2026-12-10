@@ -69,11 +69,11 @@ class _FunctionCFG:
                exception_targets: tuple[str, ...], unhandled_exception: str,
                finalizers: tuple[list[ast.stmt], ...]) -> str:
         routed = target
-        for index in reversed(range(len(finalizers))):
+        for index in range(len(finalizers)):
             body = finalizers[index]
             routed = self._block(
                 body, routed, loop, exception_targets[:0],
-                unhandled_exception, finalizers[:index],
+                routed, finalizers[:index],
             )
             wrapper = self._node("finally_entry", body[0].lineno if body else 1, 0, "finally")
             self._edge(wrapper, routed, "finally_execute")
@@ -188,14 +188,14 @@ class _FunctionCFG:
                 handler_node = self._node("exception_handler", handler_line, column, handler_label)
                 handler_body = self._block(
                     handler.body, normal_successor, loop, exception_targets,
-                    unhandled_exception, finalizers_with_current,
+                    unhandled_target, finalizers_with_current,
                 )
                 self._edge(handler_node, handler_body, "handler_body")
                 handler_entries.append(handler_node)
 
             else_entry = self._block(
                 statement.orelse, normal_successor, loop, exception_targets,
-                unhandled_exception, finalizers_with_current,
+                unhandled_target, finalizers_with_current,
             )
             unhandled_target = self._route(
                 unhandled_exception or self.exit_id, loop, (), unhandled_exception or self.exit_id,
@@ -254,7 +254,7 @@ class _FunctionCFG:
 
     def build(self, function_node: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, Any]:
         entry = self._node("entry", function_node.lineno, function_node.col_offset, "function entry")
-        body_entry = self._block(function_node.body, self.exit_id)
+        body_entry = self._block(function_node.body, self.exit_id, unhandled_exception=self.exit_id)
         self._edge(entry, body_entry, "function_body")
         self.nodes.sort(key=lambda item: (
             item["source_location"]["line"], item["source_location"]["column"],
