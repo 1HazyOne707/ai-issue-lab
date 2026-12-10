@@ -143,6 +143,7 @@ def build_module_graph(
 
     edges: list[dict[str, Any]] = []
     unresolved_count = 0
+    unresolved_symbols = 0
     ambiguous_count = 0
     unsupported_count = 0
 
@@ -187,11 +188,23 @@ def build_module_graph(
         resolution = "unresolved"
         target_id = None
         classification = "unresolved"
+        symbol_resolution = None
 
         if len(candidates) == 1:
             target_id = candidates[0]["id"]
-            resolution = "resolved"
-            classification = "repository_local"
+            if candidates[0].get("status") in ("parsed", "inferred_from_indexed_paths"):
+                resolution = "resolved"
+                classification = "repository_local"
+                if record.get("kind") == "symbol":
+                    symbol_resolution = (
+                        "resolved" if record.get("resolution") == "resolved"
+                        or target_name != raw_target else "unresolved"
+                    )
+                    if symbol_resolution == "unresolved":
+                        unresolved_symbols += 1
+            else:
+                resolution = "unresolved"
+                classification = "repository_local_unavailable"
         elif len(candidates) > 1:
             resolution = "ambiguous"
             classification = "repository_local_ambiguous"
@@ -233,6 +246,7 @@ def build_module_graph(
             "imported_name": imported_name,
             "target_symbol": target_symbol,
             "index_resolution": record.get("resolution"),
+            "symbol_resolution": symbol_resolution,
         })
 
     edges.sort(key=lambda item: (
@@ -283,10 +297,11 @@ def build_module_graph(
         "coverage": {
             "status": "partial" if (
                 source_coverage.get("status") != "complete"
-                or unresolved_count or ambiguous_count or unsupported_count
+                or unresolved_count or unresolved_symbols or ambiguous_count or unsupported_count
             ) else "complete",
             "source_index_status": source_coverage.get("status", "unknown"),
             "unresolved_edges": unresolved_count,
+            "unresolved_symbols": unresolved_symbols,
             "ambiguous_edges": ambiguous_count,
             "unsupported_star_imports": unsupported_count,
             "external_classification": "third_party requires explicit known_third_party input; other non-stdlib imports remain unknown",
