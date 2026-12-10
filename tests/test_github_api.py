@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from scripts.github_api import (
     ScanBudget,
     ScanBudgetExceeded,
+    RateLimitDeferred,
     rate_limit_delay_seconds,
     use_budget,
     current_budget,
@@ -106,6 +107,20 @@ class GitHubAPIBudgetTests(unittest.TestCase):
         self.assertEqual(payload, b'{"ok":true}')
         self.assertEqual(calls, [10, 10])
         sleep.assert_called_once_with(7.0)
+
+    def test_exhausted_rate_limit_retries_defer_with_retry_metadata(self):
+        error = HTTPError(
+            "https://api.github.com/test", 429, "Too Many Requests",
+            {"Retry-After": "0"}, io.BytesIO(b'{"message":"rate limited"}'),
+        )
+        with patch("scripts.github_api.time.sleep"):
+            with self.assertRaises(RateLimitDeferred) as raised:
+                read_response_with_rate_limit_retry(
+                    object(), timeout=10, opener=lambda request, timeout: (_ for _ in ()).throw(error),
+                )
+        self.assertIsInstance(raised.exception, ScanBudgetExceeded)
+        self.assertEqual(raised.exception.resource, "rate_limit_wait")
+        self.assertEqual(raised.exception.retry_after_seconds, 0.0)
 
     def test_rate_limit_retry_attempts_count_against_request_budget(self):
         error = HTTPError(
