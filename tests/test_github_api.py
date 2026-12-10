@@ -19,7 +19,7 @@ from scripts.github_api import (
 class GitHubAPIBudgetTests(unittest.TestCase):
     def test_request_page_repository_and_elapsed_budgets_are_independent(self):
         budget = ScanBudget(
-            max_requests=2, max_pages=1, max_repositories=1, max_elapsed_seconds=30,
+            max_requests=1, max_pages=1, max_repositories=1, max_elapsed_seconds=30,
         )
         budget.consume_request()
         budget.consume_page()
