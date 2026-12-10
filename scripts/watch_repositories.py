@@ -834,6 +834,9 @@ def select_repositories(
         seen.add(full_name.casefold())
         try:
             repo = request_json(f"/repos/{full_name}", token)
+        except ScanBudgetExceeded:
+            errors.append("Repository selection was incomplete because the scan budget was exhausted.")
+            break
         except GitHubAPIError:
             # A 404 may mean a private repository hidden from this token. Do not
             # echo the selected name or API path into a public workflow report.
@@ -1499,7 +1502,7 @@ def main() -> int:
                 "events": events, "errors": errors, "warnings": warnings,
                 "budget": budget.snapshot(),
                 "scan_status": (
-                    "partial" if discovery_status != "complete" or deferred_repositories or errors or warnings
+                    "partial" if discovery_status != "complete" or deferred_repositories or errors or warnings or budget.exhausted
                     else "complete"
                 ),
                 "alert_deliveries": [],
