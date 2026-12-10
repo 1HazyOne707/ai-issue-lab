@@ -443,11 +443,20 @@ def fetch_commit_comparison(
     comparison: dict[str, Any] | None = None
     files_status = "complete"
     commits_status = "unavailable"
+    budget = current_budget()
     for page in range(1, 4):
-        payload = request_json(
-            f"/repos/{full_name}/compare/{base_sha}...{head_sha}", token,
-            {"per_page": PAGE_SIZE, "page": page},
-        )
+        try:
+            if budget is not None:
+                budget.consume_page()
+            payload = request_json(
+                f"/repos/{full_name}/compare/{base_sha}...{head_sha}", token,
+                {"per_page": PAGE_SIZE, "page": page},
+            )
+        except ScanBudgetExceeded as exc:
+            exc.partial_items = files
+            exc.next_page = page
+            exc.pages_collected = page - 1
+            raise
         if not isinstance(payload, dict) or not isinstance(payload.get("files"), list):
             raise GitHubAPIError("commit comparison response is missing its files array")
         if comparison is None:
@@ -691,7 +700,20 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
                     full_name, token, str(previous["head_sha"]), str(incident["head_sha"]),
                 )
                 incident["commit_comparison_status"] = incident["commit_comparison"]["files_status"]
-            except (GitHubAPIError, ScanBudgetExceeded, RateLimitDeferred) as exc:
+            except ScanBudgetExceeded as exc:
+                incident["commit_comparison"] = {
+                    "base_sha": previous["head_sha"],
+                    "head_sha": incident["head_sha"],
+                    "files_status": "partial_budget",
+                    "files": exc.partial_items or [],
+                    "commits_status": "partial_or_unavailable",
+                    "commits": [],
+                    "next_page": exc.next_page,
+                    "pages_collected": exc.pages_collected,
+                }
+                incident["commit_comparison_status"] = "partial_budget"
+                incident["evidence_errors"].append(f"commit diff since previous success: {exc}")
+            except (GitHubAPIError, RateLimitDeferred) as exc:
                 incident["commit_comparison_status"] = "failed"
                 incident["evidence_errors"].append(f"commit diff since previous success: {exc}")
         else:
