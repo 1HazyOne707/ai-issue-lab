@@ -536,7 +536,9 @@ class RepositoryWatcherTests(unittest.TestCase):
         }
         with patch.object(watch_repositories, "fetch_workflow_jobs", return_value=[]), patch.object(
             watch_repositories, "fetch_previous_successful_run",
-            side_effect=ScanBudgetExceeded("page budget exhausted", resource="pages"),
+            side_effect=ScanBudgetExceeded(
+                "page budget exhausted", resource="pages", next_page=1, pages_collected=0,
+            ),
         ):
             incident = watch_repositories.build_ci_incident("acme/project", "token", run)
         self.assertEqual(incident["comparison_status"], "failed")
@@ -741,7 +743,8 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertFalse(complete)
         self.assertEqual(errors, [])
         self.assertEqual(len(warnings), 1)
-        self.assertIn("workflow runs are not accessible", warnings[0])
+        self.assertIn("workflow run coverage incomplete", warnings[0])
+        self.assertIn("HTTP 403", warnings[0])
         self.assertEqual(
             repo_state["last_successful_scan"],
             (now - timedelta(hours=1)).isoformat(),
