@@ -929,6 +929,8 @@ def render_html(dashboard: dict[str, Any]) -> str:
                                 f'<li><a href="{esc(evidence_url)}" rel="noreferrer">Evidence: '
                                 f'{esc(evidence_label)}</a></li>'
                             )
+                    for limitation in item.get("limitations", []):
+                        items.append(f"<li><small>Limitation: {esc(limitation)}</small></li>")
             artifact = category.get("artifact") or {}
             if name == "agent_findings" and artifact.get("artifact_run_url"):
                 items.append(
