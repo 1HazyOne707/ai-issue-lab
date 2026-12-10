@@ -825,7 +825,7 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
             incident["previous_successful_run_search"] = {"status": "failed", "reason": str(exc)}
         incident["evidence_errors"].append(f"previous successful run comparison: {exc}")
 
-    if incident.get("comparison_status") == "no_prior_successful_run_found":
+    if (incident.get("previous_successful_run_search") or {}).get("status") == "complete_no_match":
         incident["regression_attribution_status"] = "insufficient_history_no_prior_successful_run"
         incident["regression_file_candidates"] = {
             "status": "insufficient_history", "ranked_candidates": [],
