@@ -60,7 +60,7 @@ class ProviderContractTests(unittest.TestCase):
             "schema_version": "1.0",
             "packet_type": "github_actions_failure_evidence",
             "source": {"repository": "acme/engine", "workflow_run_id": 91,
-                       "url": "https://github.com/acme/engine/actions/runs/91",
+                       "workflow_run_url": "https://github.com/acme/engine/actions/runs/91",
                        "head_sha": "c" * 40},
             "completeness": {"partial": True, "errors": ["job log unavailable"]},
             "diagnosis": "not_performed",
@@ -68,6 +68,7 @@ class ProviderContractTests(unittest.TestCase):
         }
         result = adapt_result(payload)
         self.assertEqual(result["identity"]["subject"]["id"], 91)
+        self.assertEqual(result["identity"]["subject"]["url"], "https://github.com/acme/engine/actions/runs/91")
         self.assertEqual(result["collection"]["status"], "partial")
         self.assertEqual(result["source_payload"]["cause_claims"], [])
 
