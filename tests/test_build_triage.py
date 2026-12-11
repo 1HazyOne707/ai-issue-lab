@@ -61,7 +61,13 @@ class BuildTriageTests(unittest.TestCase):
         self.assertEqual(record["source"]["repository"], "acme/widget")
         self.assertEqual(record["item"]["attributes"]["labels"], ["bug", "priority:unreviewed"])
         self.assertEqual(record["coverage"]["labels_preserved"], ["bug", "priority:unreviewed"])
+        self.assertEqual(record["schema_version"], "1.0")
         self.assertEqual(record["recommendations"][0]["action"], "consider_assigning_an_owner")
+        recommendation = record["recommendations"][0]
+        evidence_refs = {item["ref"] for item in record["evidence"]}
+        self.assertGreaterEqual(recommendation["confidence"], 0.0)
+        self.assertLessEqual(recommendation["confidence"], 1.0)
+        self.assertTrue(set(recommendation["evidence_refs"]).issubset(evidence_refs))
         self.assertFalse(record["recommendations"][0]["action_applied"])
         self.assertEqual(record["actions_applied"], [])
 
@@ -133,6 +139,28 @@ class BuildTriageTests(unittest.TestCase):
         second = build_triage.build_triage_record(issue_report())
         self.assertEqual(first["triage_id"], second["triage_id"])
 
+
+
+    def test_closed_unmerged_pr_is_distinct_from_merged(self):
+        packet = pr_packet()
+        packet["pull_request"].update({"state": "closed", "merged": False, "draft": False})
+        record = build_triage.build_triage_record(packet)
+        self.assertEqual(record["item"]["classification"], "closed_unmerged")
+        self.assertEqual(record["recommendations"], [])
+
+    def test_changes_requested_review_is_evidence_linked(self):
+        packet = pr_packet()
+        packet["discussion"]["reviews"] = [
+            {"state": "CHANGES_REQUESTED", "url": "https://github.com/acme/widget/pull/4#pullrequestreview-2"}
+        ]
+        record = build_triage.build_triage_record(packet)
+        recommendation = next(
+            x for x in record["recommendations"]
+            if x["action"] == "address_requested_review_changes"
+        )
+        evidence_refs = {item["ref"] for item in record["evidence"]}
+        self.assertTrue(recommendation["evidence_refs"])
+        self.assertTrue(set(recommendation["evidence_refs"]).issubset(evidence_refs))
 
     def test_incomplete_review_collection_does_not_recommend_review(self):
         packet = pr_packet()
