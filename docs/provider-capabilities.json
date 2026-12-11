@@ -1,0 +1,36 @@
+{
+  "contract_version": "1.0",
+  "provider_id": "ai_issue_lab",
+  "provider_version": "1.0",
+  "deterministic": true,
+  "model_reasoning": false,
+  "default_access": "read_only",
+  "write_capabilities": [],
+  "providers": {
+    "repository_watcher.finding_bundle": {
+      "input": "watcher_finding_bundle",
+      "description": "Typed evidence and findings emitted by Repository Watcher.",
+      "read_only": true
+    },
+    "ci_failure_evidence.packet": {
+      "input": "github_actions_failure_evidence",
+      "description": "Bounded GitHub Actions failure evidence packet.",
+      "read_only": true
+    },
+    "issue_analyzer.report": {
+      "input": "issue_analyzer_report",
+      "description": "Source-linked issue and discussion extraction report.",
+      "read_only": true
+    },
+    "pull_request_evidence.packet": {
+      "input": "github_pull_request_evidence",
+      "description": "Source-linked pull-request evidence packet.",
+      "read_only": true
+    },
+    "structured_triage.record": {
+      "input": "github_work_item_triage",
+      "description": "Deterministic work-item triage recommendations and evidence.",
+      "read_only": true
+    }
+  }
+}

@@ -98,6 +98,10 @@ A manual, read-only dashboard aggregates open issues, open pull requests, recent
 
 The Repository Watcher and Issue Analyzer use configurable request, page, repository, and elapsed-time budgets. Primary and secondary GitHub rate limits honor Retry-After/reset guidance, with bounded retries. Reports expose actual budget use, partial coverage, and deferred pages or repositories. See docs/api-budgets.md.
 
+### Native evidence-provider contract
+
+The versioned provider-result envelope exposes capability discovery and lossless adapters for the Repository Watcher finding bundle, standalone CI failure packet, Issue Analyzer report, PR evidence packet, and structured triage record. It preserves each native payload and its schema version, carries repository/revision identity when supplied, and reports missing coverage as `not_reported` rather than assuming completeness. The adapter is deterministic and read-only; it does not perform collection, interpretation, causal inference, or Tess-side integration. See [the native provider contract](docs/native-evidence-provider-contract.md), [capability manifest](docs/provider-capabilities.json), and [provider-result schema](schemas/provider-result.schema.json).
+
 ### Evidence provenance and typed findings
 
 The versioned evidence-record model (docs/evidence-records.md) gives source references stable IDs, provenance, collection timestamps, explicit evidence status, and typed findings. The Repository Watcher keeps direct observations separate from derived interpretations and recommendations. Confidence is ordinal with an explicit basis, not a probability. Stale, conflicting, truncated, and unavailable evidence remains visible; unsupported verified outcomes are rejected.
