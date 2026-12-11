@@ -1,0 +1,33 @@
+name: Structured Issue and PR Triage
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/structured-triage.yml'
+      - 'scripts/build_triage.py'
+      - 'tests/test_build_triage.py'
+      - 'docs/structured-triage.md'
+      - 'README.md'
+  pull_request:
+    paths:
+      - '.github/workflows/structured-triage.yml'
+      - 'scripts/build_triage.py'
+      - 'tests/test_build_triage.py'
+      - 'docs/structured-triage.md'
+      - 'README.md'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run repository behavior tests
+        run: python -m unittest discover -s tests -v
