@@ -34,13 +34,11 @@ class EndToEndEnvironmentTests(unittest.TestCase):
 
     def _scan(self, repository: str):
         state = {
-            "repositories": {
-                repository: {"last_successful_scan": "2026-12-01T00:00:00+00:00"},
-            },
+            "last_successful_scan": "2026-12-01T00:00:00+00:00",
             "seen": {},
         }
         events, errors, warnings, complete = watch_repositories.scan_repository(
-            repository, FIXTURE_TOKEN, state, lookback_days=30,
+            repository, FIXTURE_TOKEN, state, lookback_hours=24 * 30,
         )
         return state, events, errors, warnings, complete
 
@@ -75,7 +73,7 @@ class EndToEndEnvironmentTests(unittest.TestCase):
         self.assertTrue(success_complete, (success_errors, success_warnings))
         self.assertEqual(success_events, [])
         self.assertEqual(
-            success_state["repositories"]["fixture-owner/success"]["last_successful_scan"],
+            success_state["last_successful_scan"],
             FIXED_NOW.isoformat(),
         )
 
@@ -103,7 +101,7 @@ class EndToEndEnvironmentTests(unittest.TestCase):
             (partial_errors, partial_warnings),
         )
         self.assertEqual(
-            partial_state["repositories"]["fixture-owner/partial"]["last_successful_scan"],
+            partial_state["last_successful_scan"],
             "2026-12-01T00:00:00+00:00",
         )
 
@@ -116,7 +114,7 @@ class EndToEndEnvironmentTests(unittest.TestCase):
             (denied_errors, denied_warnings),
         )
         self.assertEqual(
-            denied_state["repositories"]["fixture-owner/denied"]["last_successful_scan"],
+            denied_state["last_successful_scan"],
             "2026-12-01T00:00:00+00:00",
         )
         denied_run_requests = [
@@ -136,7 +134,7 @@ class EndToEndEnvironmentTests(unittest.TestCase):
             "fixture-owner", "success", 7, issue, comments,
             {"status": "complete", "comments_collected": len(comments)},
         )
-        self.assertEqual(report["issue"]["number"], 7)
+        self.assertEqual(report["source"]["issue_number"], 7)
         self.assertEqual(len(report["comments"]), 1)
         self.assertEqual(report["collection"]["status"], "complete")
 
@@ -254,7 +252,7 @@ class EndToEndEnvironmentTests(unittest.TestCase):
         self.assertEqual(len(self.api.state.mutation_attempts), 2)
 
     def test_invalid_credentials_fail_closed_and_server_resources_are_cleaned_up(self):
-        with self.assertRaises(GitHubAPIError):
+        with self.assertRaises(WatcherGitHubAPIError):
             watch_repositories.discover_repositories("fixture-owner", "wrong-token")
         self.assertTrue(self.api.state.requests)
         self.assertTrue(all(request["authorization"] == "Bearer wrong-token" for request in self.api.state.requests))
