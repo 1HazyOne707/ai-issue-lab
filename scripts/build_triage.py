@@ -11,8 +11,8 @@ from typing import Any
 
 SCHEMA_VERSION = "1.0"
 CLOSING_REFERENCE = re.compile(
-    r"\\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\\s+"
-    r"(?:(?P<owner>[\\w.-]+)/(?P<repo>[\\w.-]+))?#(?P<number>[1-9]\\d*)\\b",
+    r"\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\s+"
+    r"(?:(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+))?#(?P<number>[1-9]\d*)\b",
     re.IGNORECASE,
 )
 FAILURE_CONCLUSIONS = {"failure", "timed_out", "cancelled", "action_required"}
