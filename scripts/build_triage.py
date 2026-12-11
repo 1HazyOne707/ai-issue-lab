@@ -122,8 +122,9 @@ def _issue_triage(report: dict[str, Any]) -> dict[str, Any]:
         "labels_preserved": labels,
     }
     return _record(
-        "issue", source.get("repository") or (
-            f"{source.get('owner')}/{source.get('repository')}" if source.get("owner") else None
+        "issue", (
+            f"{source.get('owner')}/{source.get('repository')}"
+            if source.get("owner") and source.get("repository") else source.get("repository")
         ),
         source["url"], issue.get("title"), state, classification, classification_ref,
         evidence, recommendations, list(linked_work.values()), coverage,
@@ -289,7 +290,7 @@ def _pr_triage(packet: dict[str, Any]) -> dict[str, Any]:
         ),
         "reviews": "collected" if reviews_complete else "unknown",
         "assessment": "not_performed",
-        "unknown_labels_preserved": [],
+        "labels_preserved": [],
     }
     return _record(
         "pull_request", source.get("repository"), url, pr.get("title"),
