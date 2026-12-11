@@ -47,7 +47,7 @@ def pr_packet(**overrides):
              "html_url": "https://github.com/acme/widget/actions/runs/10"}
         ]}, "combined_status": {"items": []}},
         "discussion": {"reviews": []},
-        "completeness": {"complete": True, "linked_issue_errors": []},
+        "completeness": {"complete": True, "reviews": True, "linked_issues": True, "linked_issue_errors": []},
     }
     for key, value in overrides.items():
         packet[key] = value
@@ -58,8 +58,9 @@ class BuildTriageTests(unittest.TestCase):
     def test_open_unassigned_issue_recommends_owner_and_preserves_unknown_labels(self):
         record = build_triage.build_triage_record(issue_report())
         self.assertEqual(record["item"]["classification"], "open_unassigned")
+        self.assertEqual(record["source"]["repository"], "acme/widget")
         self.assertEqual(record["item"]["attributes"]["labels"], ["bug", "priority:unreviewed"])
-        self.assertEqual(record["coverage"]["unknown_labels_preserved"], ["bug", "priority:unreviewed"])
+        self.assertEqual(record["coverage"]["labels_preserved"], ["bug", "priority:unreviewed"])
         self.assertEqual(record["recommendations"][0]["action"], "consider_assigning_an_owner")
         self.assertFalse(record["recommendations"][0]["action_applied"])
         self.assertEqual(record["actions_applied"], [])
@@ -130,6 +131,22 @@ class BuildTriageTests(unittest.TestCase):
         first = build_triage.build_triage_record(issue_report())
         second = build_triage.build_triage_record(issue_report())
         self.assertEqual(first["triage_id"], second["triage_id"])
+
+
+    def test_incomplete_review_collection_does_not_recommend_review(self):
+        packet = pr_packet()
+        packet["completeness"]["reviews"] = False
+        record = build_triage.build_triage_record(packet)
+        self.assertNotIn("request_or_complete_review", [x["action"] for x in record["recommendations"]])
+
+    def test_non_success_non_failure_check_conclusion_is_not_reported_as_success(self):
+        packet = pr_packet()
+        packet["ci"]["check_runs"]["items"] = [
+            {"name": "optional", "status": "completed", "conclusion": "neutral",
+             "html_url": "https://github.com/acme/widget/actions/runs/10"}
+        ]
+        record = build_triage.build_triage_record(packet)
+        self.assertEqual(record["item"]["attributes"]["ci_state"], "unknown")
 
     def test_unsupported_input_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "unsupported input"):
