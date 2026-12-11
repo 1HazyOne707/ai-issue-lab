@@ -53,7 +53,8 @@ See `schemas/provider-result.schema.json` for the JSON Schema. Important fields:
 - `provider`: provider and skill identity/version.
 - `identity.repository`: repository identity when present in the producer source.
 - `identity.revision`: exact source revision fields supplied by the producer (for example PR base/head SHAs). Missing revisions remain absent.
-- `identity.investigation_id` and `identity.result_id`: deterministic SHA-256-derived identifiers based on provider identity, source identity, native schema version, and the complete native payload digest.
+- `identity.investigation_id`: deterministic and source-bound when repository, revision, or subject identity is available; otherwise null rather than inventing an investigation identity.
+- `identity.result_id`: deterministic SHA-256-derived identifier that includes the complete native payload digest, so distinct outputs remain distinct.
 - `collection.status`: `complete`, `partial`, `unavailable`, or `not_reported`. The adapter only normalizes explicit producer coverage; it does not infer success from empty error lists or nonempty data.
 - `collection.collected_at`: producer `generated_at`, explicitly labeled as such. This is not represented as the time Tess consumed the result.
 - `evidence_semantics`: explicitly states that the adapter did not interpret evidence or establish causality.
