@@ -71,7 +71,8 @@ class EndToEndEnvironmentTests(unittest.TestCase):
             "fixture-owner/success",
         )
         self.assertTrue(success_complete, (success_errors, success_warnings))
-        self.assertEqual(success_events, [])
+        self.assertTrue(success_events)
+        self.assertFalse(any(event.get("kind") == "workflow_failure" for event in success_events))
         self.assertEqual(
             success_state["last_successful_scan"],
             FIXED_NOW.isoformat(),
