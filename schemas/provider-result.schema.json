@@ -27,7 +27,7 @@
         "repository": {"type": ["string", "null"]},
         "revision": {"type": "object", "additionalProperties": {"type": "string"}},
         "subject": {"type": "object"},
-        "investigation_id": {"type": "string"},
+        "investigation_id": {"type": ["string", "null"]},
         "result_id": {"type": "string"},
         "native_schema_version": {"type": ["string", "null"]},
         "source_payload_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
