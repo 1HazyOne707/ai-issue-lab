@@ -155,7 +155,7 @@ def adapt_result(payload: dict[str, Any]) -> dict[str, Any]:
         or source.get("pull_request_number")
         or source.get("issue_number")
         or payload.get("triage_id"),
-        "url": source.get("url") or source.get("pull_request_url"),
+        "url": source.get("url") or source.get("pull_request_url") or source.get("workflow_run_url"),
     }
     payload_digest = hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
     investigation_identity = {
