@@ -157,13 +157,20 @@ def adapt_result(payload: dict[str, Any]) -> dict[str, Any]:
         or payload.get("triage_id"),
         "url": source.get("url") or source.get("pull_request_url"),
     }
-    identity = {
+    payload_digest = hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
+    investigation_identity = {
         "provider_id": provider_id,
         "repository": repository,
         "revision": revision,
         "subject": native_subject,
         "native_schema_version": payload.get("schema_version"),
-        "source_payload_digest": hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest(),
+    }
+    has_investigation_identity = bool(
+        repository or revision or native_subject.get("id") or native_subject.get("url")
+    )
+    identity = {
+        **investigation_identity,
+        "source_payload_digest": payload_digest,
     }
     generated_at = payload.get("generated_at")
     if not isinstance(generated_at, str):
@@ -181,8 +188,8 @@ def adapt_result(payload: dict[str, Any]) -> dict[str, Any]:
         },
         "identity": {
             **identity,
-            "investigation_id": _stable_id("investigation", identity),
-            "result_id": _stable_id("result", identity),
+            "investigation_id": _stable_id("investigation", investigation_identity) if has_investigation_identity else None,
+            "result_id": _stable_id("result", {"identity": investigation_identity, "payload_digest": payload_digest}),
         },
         "collection": {
             "status": _native_coverage(payload, provider_id)["status"],
