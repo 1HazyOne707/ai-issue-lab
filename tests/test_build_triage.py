@@ -115,6 +115,7 @@ class BuildTriageTests(unittest.TestCase):
 
     def test_unresolved_linked_issue_error_is_not_treated_as_closed(self):
         packet = pr_packet()
+        packet["requirements"]["linked_issues"] = []
         packet["completeness"]["linked_issue_errors"] = [
             {"reference": "acme/widget#8", "url": "https://github.com/acme/widget/issues/8", "error": "HTTP 403"}
         ]
