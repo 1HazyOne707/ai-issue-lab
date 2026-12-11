@@ -83,6 +83,7 @@ class ProviderContractTests(unittest.TestCase):
         result = adapt_result(payload)
         self.assertEqual(result["collection"]["status"], "not_reported")
         self.assertIsNone(result["identity"]["repository"])
+        self.assertIsNone(result["identity"]["investigation_id"])
         self.assertEqual(result["source_payload"], payload)
 
     def test_triage_record_remains_recommendations_only(self):
