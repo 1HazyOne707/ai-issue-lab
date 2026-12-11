@@ -117,7 +117,7 @@ def _native_coverage(payload: dict[str, Any], provider_id: str) -> dict[str, Any
                 "details": native,
             }
     if provider_id == "issue_analyzer.report":
-        native = payload.get("collection_status")
+        native = payload.get("collection")
         if isinstance(native, dict):
             status = native.get("status")
             normalized = status if status in {"complete", "partial", "unavailable"} else "not_reported"
