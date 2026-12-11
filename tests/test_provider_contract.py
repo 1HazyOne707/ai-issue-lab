@@ -27,7 +27,7 @@ class ProviderContractTests(unittest.TestCase):
                        "url": "https://github.com/acme/engine/issues/17"},
             "issue": {"title": "Example", "state": "open"},
             "comments": [],
-            "collection_status": {"status": "partial", "comments_complete": False},
+            "collection": {"status": "partial", "comments_complete": False},
         }
         original = copy.deepcopy(payload)
         first = adapt_result(payload)
