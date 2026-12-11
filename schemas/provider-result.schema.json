@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/1HazyOne707/ai-issue-lab/blob/main/schemas/provider-result.schema.json",
+  "title": "AI Issue Lab provider result",
+  "type": "object",
+  "required": ["contract_version", "provider", "identity", "collection", "evidence_semantics", "source_payload"],
+  "properties": {
+    "contract_version": {"const": "1.0"},
+    "provider": {
+      "type": "object",
+      "required": ["provider_id", "provider_version", "skill_id", "skill_version", "deterministic", "model_reasoning"],
+      "properties": {
+        "provider_id": {"const": "ai_issue_lab"},
+        "provider_version": {"type": "string"},
+        "skill_id": {"type": "string"},
+        "skill_version": {"type": "string"},
+        "deterministic": {"const": true},
+        "model_reasoning": {"const": false}
+      },
+      "additionalProperties": false
+    },
+    "identity": {
+      "type": "object",
+      "required": ["provider_id", "repository", "revision", "subject", "investigation_id", "result_id", "native_schema_version", "source_payload_digest"],
+      "properties": {
+        "provider_id": {"type": "string"},
+        "repository": {"type": ["string", "null"]},
+        "revision": {"type": "object", "additionalProperties": {"type": "string"}},
+        "subject": {"type": "object"},
+        "investigation_id": {"type": "string"},
+        "result_id": {"type": "string"},
+        "native_schema_version": {"type": ["string", "null"]},
+        "source_payload_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "additionalProperties": false
+    },
+    "collection": {
+      "type": "object",
+      "required": ["status", "collected_at", "time_semantics", "coverage"],
+      "properties": {
+        "status": {"enum": ["complete", "partial", "unavailable", "not_reported"]},
+        "collected_at": {"type": ["string", "null"], "format": "date-time"},
+        "time_semantics": {"enum": ["producer_generated_at", "not_provided"]},
+        "coverage": {"type": "object"}
+      },
+      "additionalProperties": false
+    },
+    "evidence_semantics": {
+      "type": "object",
+      "required": ["source_payload_preserved", "interpretation_performed_by_adapter", "causality_established_by_adapter", "source_payload_digest"],
+      "properties": {
+        "source_payload_preserved": {"const": true},
+        "interpretation_performed_by_adapter": {"const": false},
+        "causality_established_by_adapter": {"const": false},
+        "source_payload_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "additionalProperties": false
+    },
+    "source_payload": {"type": "object"}
+  },
+  "additionalProperties": false
+}
