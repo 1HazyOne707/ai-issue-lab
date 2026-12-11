@@ -53,7 +53,8 @@ def _issue_triage(report: dict[str, Any]) -> dict[str, Any]:
 
     evidence: list[dict[str, Any]] = []
     body_ref = _evidence(evidence, "issue_body", source["url"], "Issue body and lifecycle metadata")
-    comments = report.get("comments") or []
+    comments_value = report.get("comments")
+    comments = comments_value if isinstance(comments_value, list) else []
     comment_refs = []
     for comment in comments:
         if isinstance(comment, dict):
@@ -115,10 +116,10 @@ def _issue_triage(report: dict[str, Any]) -> dict[str, Any]:
         "source_report": "issue_analyzer",
         "source_report_schema": report.get("schema_version"),
         "source_metadata": True,
-        "comments": "collected" if isinstance(comments, list) else "unknown",
+        "comments": "collected" if isinstance(comments_value, list) else "not_reported",
         "linked_work_resolution": "not_supported_by_issue_analyzer",
         "labels_interpreted": False,
-        "unknown_labels_preserved": labels,
+        "labels_preserved": labels,
     }
     return _record(
         "issue", source.get("repository") or (
@@ -173,7 +174,9 @@ def _pr_triage(packet: dict[str, Any]) -> dict[str, Any]:
             if ref:
                 status_refs.append(ref)
 
-    reviews = ((packet.get("discussion") or {}).get("reviews") or [])
+    reviews_value = (packet.get("discussion") or {}).get("reviews")
+    reviews = reviews_value if isinstance(reviews_value, list) else []
+    reviews_complete = completeness.get("reviews") is True and isinstance(reviews_value, list)
     review_refs = []
     review_states = []
     for review in reviews:
@@ -205,18 +208,22 @@ def _pr_triage(packet: dict[str, Any]) -> dict[str, Any]:
             0.98, [x for x in check_refs],
             limitations=["A failed check does not establish the cause of failure."],
         ))
-    if classification == "open_for_review" and "CHANGES_REQUESTED" in review_states:
+    if classification == "open_for_review" and reviews_complete and "CHANGES_REQUESTED" in review_states:
         recommendations.append(_recommendation(
             "pr.review_changes_requested", "address_requested_review_changes",
             "At least one collected review has state CHANGES_REQUESTED.",
             0.98, review_refs,
             limitations=["The packet preserves review text; this rule does not interpret requested changes."],
         ))
-    elif classification == "open_for_review" and not any(s == "APPROVED" for s in review_states):
+    elif classification == "open_for_review" and reviews_complete and not any(s == "APPROVED" for s in review_states):
+        review_collection_ref = _evidence(
+            evidence, "review_collection", url,
+            "Review collection completed and no APPROVED review was present",
+        )
         recommendations.append(_recommendation(
             "pr.no_approval_recorded", "request_or_complete_review",
             "No APPROVED review appears in the collected review records.",
-            0.85, review_refs or [metadata_ref] if metadata_ref else [],
+            0.85, review_refs or ([review_collection_ref] if review_collection_ref else []),
             limitations=["Absence of an approval in this packet is not proof that no review occurred outside the collected data."],
         ))
     if classification == "draft":
@@ -226,7 +233,8 @@ def _pr_triage(packet: dict[str, Any]) -> dict[str, Any]:
             0.99, [metadata_ref] if metadata_ref else [],
         ))
 
-    linked_issues = ((packet.get("requirements") or {}).get("linked_issues") or [])
+    linked_issues_value = (packet.get("requirements") or {}).get("linked_issues")
+    linked_issues = linked_issues_value if isinstance(linked_issues_value, list) else []
     linked_errors = ((completeness.get("linked_issue_errors") or []))
     linked_work = []
     open_linked_refs = []
@@ -265,7 +273,9 @@ def _pr_triage(packet: dict[str, Any]) -> dict[str, Any]:
         check_coverage = "complete" if ci["check_runs"]["complete"] else "partial"
     ci_state = (
         "failure" if failed_checks else "pending" if pending_checks else
-        "success" if check_runs and check_coverage == "complete" else "unknown"
+        "success" if check_runs and check_coverage == "complete"
+        and all(item.get("conclusion") == "success" for item in check_runs if isinstance(item, dict))
+        and all(isinstance(item, dict) for item in check_runs) else "unknown"
     )
     coverage = {
         "source_report": "pr_review_packet",
@@ -274,8 +284,10 @@ def _pr_triage(packet: dict[str, Any]) -> dict[str, Any]:
         "check_runs": check_coverage,
         "ci_state": ci_state,
         "linked_issue_errors": linked_errors,
-        "linked_work_resolution": "partial" if linked_errors else "collected",
-        "reviews": "collected" if isinstance(reviews, list) else "unknown",
+        "linked_work_resolution": "partial" if linked_errors else (
+            "collected" if completeness.get("linked_issues") is True else "unknown"
+        ),
+        "reviews": "collected" if reviews_complete else "unknown",
         "assessment": "not_performed",
         "unknown_labels_preserved": [],
     }
