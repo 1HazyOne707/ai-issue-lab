@@ -89,9 +89,10 @@ def _identify(payload: dict[str, Any]) -> tuple[str, dict[str, Any], str]:
 
 def _repository(source: dict[str, Any]) -> str | None:
     value = source.get("repository")
+    owner = source.get("owner")
     if isinstance(value, str) and value.strip():
-        return value.strip()
-    owner, name = source.get("owner"), source.get("repository_name")
+        return f"{owner}/{value.strip()}" if isinstance(owner, str) and owner else value.strip()
+    name = source.get("repository_name")
     if isinstance(owner, str) and isinstance(name, str):
         return f"{owner}/{name}"
     return None
