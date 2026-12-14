@@ -19,7 +19,7 @@ The baseline analyzer is deterministic and does not require an external LLM or A
 
 ### Repository Watcher
 
-The Repository Watcher runs every 10 minutes and can also be started manually from **Actions → Repository Watcher**. It discovers non-archived **public** repositories owned by the selected GitHub account and collects:
+The Repository Watcher runs every five minutes and can also be started manually from **Actions → Repository Watcher**. It discovers non-archived **public** repositories owned by the selected GitHub account and collects:
 
 - Issue and pull-request updates
 - Issue comments
@@ -132,7 +132,7 @@ Pull requests and pushes that change the analyzer, watcher, tests, workflow, or 
 
 ## PR Review Evidence Packet
 
-The **PR Review Evidence Packet** workflow is available under **Actions → PR Review Evidence Packet**. Run it manually with a repository owner, repository name, and pull-request number. It collects PR metadata and base/head SHAs, paginated changed-file metadata and available patches, commits, explicitly linked closing-keyword issues and acceptance-criteria bullets, check runs, combined commit status, reviews, inline review comments, and PR discussion comments.
+The **PR Review Evidence Packet** workflow is available under **Actions → PR Review Evidence Packet**. Run it manually with a repository owner, repository name, and pull-request number. It collects PR metadata and base/head SHAs, paginated changed-file metadata and available patches, commits, explicitly linked closing-keyword issues and acceptance-criteria bullets, check runs, combined commit status, reviews, inline review comments, and PR discussion comments. The separate **Automatic PR Evidence Packet** workflow performs the same read-only collection when a pull request is opened, reopened, updated with new commits, or marked ready for review in this repository. It checks out the trusted base revision, not contributor code; it does not approve, comment, request changes, or merge.
 
 The workflow uploads JSON and Markdown evidence artifacts and adds the Markdown packet to the Actions run summary. The collector is read-only: it does not check out or execute contributor code, run target-repository tests, post comments or reviews, approve, request changes, or merge.
 
