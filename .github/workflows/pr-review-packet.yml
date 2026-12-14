@@ -84,7 +84,7 @@ jobs:
           REPO: ${{ inputs.repo }}
           PR_NUMBER: ${{ inputs.pr }}
         run: |
-          python scripts/build_pr_review_packet.py \
+          python -m scripts.build_pr_review_packet \
             --owner "$OWNER" \
             --repo "$REPO" \
             --pr "$PR_NUMBER" \

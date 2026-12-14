@@ -62,7 +62,7 @@ jobs:
           REPO: ${{ github.event.inputs.repo }}
           ISSUE: ${{ github.event.inputs.issue }}
         run: |
-          python scripts/analyze_issue.py \
+          python -m scripts.analyze_issue \
             --owner "$OWNER" \
             --repo "$REPO" \
             --issue "$ISSUE" \
