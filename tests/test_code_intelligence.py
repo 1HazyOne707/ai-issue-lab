@@ -1,6 +1,6 @@
 import unittest
 
-from scripts.code_intelligence import analyze_python_source, extract_python_symbol_contexts
+from scripts.code_intelligence import analyze_python_source, extract_python_fixture_contexts, extract_python_symbol_contexts
 
 
 class CodeIntelligenceTests(unittest.TestCase):
@@ -77,6 +77,117 @@ def test_behavior():
         self.assertEqual(result["status"], "parsed")
         self.assertEqual(result["scope"], [])
         self.assertEqual(result["calls_in_innermost_scope"][0]["name"], "loads")
+
+
+    def test_resolves_cross_file_fixture_and_transitive_fixture_dependencies(self):
+        test_source = "def test_query(database):\n    assert database.status == 'ready'\n"
+        conftest = """from pytest import fixture as fx
+
+@fx
+def engine():
+    return build_engine()
+
+def build_engine():
+    return object()
+
+@fx
+def database(engine):
+    return engine
+"""
+        result = extract_python_fixture_contexts(
+            "tests/test_query.py", test_source, "test_query",
+            [{"path": "tests/conftest.py", "source": conftest}],
+        )
+        self.assertEqual(result["status"], "parsed")
+        self.assertEqual(result["requested_fixtures"], ["database"])
+        self.assertEqual(
+            [item["fixture_name"] for item in result["symbols"] if item["symbol_role"] == "fixture"],
+            ["database", "engine"],
+        )
+        self.assertEqual(result["symbols"][0]["path"], "tests/conftest.py")
+        self.assertIn("def build_engine", "\n".join(item["excerpt"] for item in result["symbols"]))
+
+    def test_nearer_conftest_fixture_overrides_repository_root_fixture(self):
+        test_source = "def test_config(config):\n    assert config\n"
+        root = "import pytest\n@pytest.fixture\ndef config():\n    return 'root'\n"
+        nested = "import pytest\n@pytest.fixture()\ndef config():\n    return 'nested'\n"
+        result = extract_python_fixture_contexts(
+            "tests/unit/test_config.py", test_source, "test_config",
+            [
+                {"path": "tests/unit/conftest.py", "source": nested},
+                {"path": "conftest.py", "source": root},
+            ],
+        )
+        self.assertEqual(len(result["symbols"]), 1)
+        self.assertEqual(result["symbols"][0]["path"], "tests/unit/conftest.py")
+        self.assertIn("nested", result["symbols"][0]["excerpt"])
+        self.assertNotIn("root", result["symbols"][0]["excerpt"])
+
+    def test_nested_fixture_override_wins_for_dependency_of_outer_fixture(self):
+        test_source = "def test_database(database):\n    assert database\n"
+        root = """import pytest
+
+@pytest.fixture
+def database(engine):
+    return engine
+
+@pytest.fixture
+def engine():
+    return "root engine"
+"""
+        nested = """import pytest
+
+@pytest.fixture
+def engine():
+    return "nested engine"
+"""
+        result = extract_python_fixture_contexts(
+            "tests/unit/test_database.py", test_source, "test_database",
+            [
+                {"path": "tests/unit/conftest.py", "source": nested},
+                {"path": "conftest.py", "source": root},
+            ],
+        )
+        fixture_symbols = [item for item in result["symbols"] if item["symbol_role"] == "fixture"]
+        self.assertEqual(
+            [(item["fixture_name"], item["path"]) for item in fixture_symbols],
+            [("database", "conftest.py"), ("engine", "tests/unit/conftest.py")],
+        )
+        self.assertNotIn("root engine", "\n".join(item["excerpt"] for item in result["symbols"]))
+
+    def test_discovers_autouse_fixture_and_its_dependencies(self):
+        test_source = "def test_state():\n    assert True\n"
+        conftest = """import pytest as pt
+
+@pt.fixture(autouse=True)
+def prepare_state(database):
+    return database
+
+@pt.fixture(name="database")
+def database_fixture():
+    return create_database()
+
+def create_database():
+    return object()
+"""
+        result = extract_python_fixture_contexts(
+            "tests/test_state.py", test_source, "test_state",
+            [{"path": "tests/conftest.py", "source": conftest}],
+        )
+        self.assertEqual(result["autouse_fixtures"], ["prepare_state"])
+        self.assertEqual(
+            [item["fixture_name"] for item in result["symbols"] if item["symbol_role"] == "fixture"],
+            ["prepare_state", "database"],
+        )
+        self.assertTrue(result["symbols"][0]["fixture_autouse"])
+
+    def test_reports_fixture_names_without_definitions_as_unresolved(self):
+        result = extract_python_fixture_contexts(
+            "tests/test_state.py", "def test_state(database):\n    assert database\n",
+            "test_state", [],
+        )
+        self.assertEqual(result["status"], "unresolved_fixtures")
+        self.assertEqual(result["unresolved_fixtures"], ["database"])
 
 
 if __name__ == "__main__":

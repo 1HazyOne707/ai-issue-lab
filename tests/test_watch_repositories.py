@@ -680,6 +680,36 @@ class RepositoryWatcherTests(unittest.TestCase):
         )
         self.assertIn("return {", contexts[0]["scope_contexts"]["symbols"][1]["excerpt"])
 
+    def test_fetch_source_contexts_resolves_fixture_from_applicable_conftest(self):
+        import base64
+        test_source = "def test_failure(database):\n    assert database\n"
+        conftest_source = "import pytest\n@pytest.fixture\ndef database():\n    return build_database()\n\ndef build_database():\n    return object()\n"
+        def payload(source):
+            return {
+                "encoding": "base64", "size": len(source),
+                "content": base64.b64encode(source.encode()).decode(),
+            }
+        def fake_request(path, token, params=None):
+            if path.endswith("/tests/test_sample.py"):
+                return payload(test_source)
+            if path.endswith("/tests/conftest.py"):
+                return payload(conftest_source)
+            raise watch_repositories.GitHubAPIError("HTTP 404: Not Found")
+        excerpts = [{"job": "tests", "step": "pytest",
+                     "excerpt": 'File "/home/runner/work/project/project/tests/test_sample.py", line 2, in test_failure'}]
+        with patch.object(watch_repositories, "request_json", side_effect=fake_request):
+            contexts = watch_repositories.fetch_source_contexts(
+                "acme/project", "token", "failed-sha", excerpts,
+            )
+        self.assertEqual(contexts[0]["fixture_context_status"], "retrieved")
+        fixtures = contexts[0]["fixture_contexts"]["symbols"]
+        self.assertEqual(
+            [item["fixture_name"] for item in fixtures if item["symbol_role"] == "fixture"],
+            ["database"],
+        )
+        self.assertIn("tests/conftest.py", [item["path"] for item in fixtures])
+        self.assertIn("def build_database", "\n".join(item["excerpt"] for item in fixtures))
+
     def test_fetch_source_contexts_redacts_secrets_in_complete_scope_contexts(self):
         import base64
         secret_token = "ghp_" + "S" * 36
@@ -800,6 +830,13 @@ class RepositoryWatcherTests(unittest.TestCase):
                             "name": "test_failure", "kind": "FunctionDef", "line": 10,
                             "end_line": 14, "excerpt": "10: def test_failure():\n12: build_record(packet)",
                         }]},
+                        "fixture_context_status": "retrieved",
+                        "fixture_contexts": {"status": "parsed", "symbols": [{
+                            "name": "database_fixture", "fixture_name": "database",
+                            "symbol_role": "fixture", "fixture_autouse": False,
+                            "path": "tests/conftest.py", "source_url": "https://github.com/acme/project/blob/failed/tests/conftest.py",
+                            "excerpt": "2: def database_fixture():\\n3: return object()",
+                        }]},
                     }],
                     "implementation_context_status": "retrieved", "implementation_contexts": [{
                         "path": "src/module.py", "status": "parsed", "context_role": "production_implementation",
@@ -821,6 +858,10 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertIn("#L12", markdown)
         self.assertIn("12: build_record(packet)", markdown)
         self.assertIn("Complete local scope evidence: parsed", markdown)
+        self.assertIn("Cross-file pytest fixture evidence: retrieved", markdown)
+        self.assertIn("tests/conftest.py", markdown)
+        self.assertIn("Pytest fixture: database", markdown)
+        self.assertIn("3: return object()", markdown)
         self.assertIn("Production implementation context: retrieved", markdown)
         self.assertIn("Implementation scope: `build_record`", markdown)
 

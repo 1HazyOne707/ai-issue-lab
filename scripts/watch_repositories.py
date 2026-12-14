@@ -16,7 +16,9 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
-from scripts.code_intelligence import analyze_python_source, extract_python_symbol_contexts
+from scripts.code_intelligence import (
+    analyze_python_source, extract_python_fixture_contexts, extract_python_symbol_contexts,
+)
 
 API_ROOT = "https://api.github.com"
 PAGE_SIZE = 100
@@ -334,6 +336,58 @@ def extract_source_locations(log_excerpts: list[dict[str, Any]], repository: str
     return list(locations.values())
 
 
+def fetch_pytest_conftest_sources(
+    full_name: str, token: str, ref_sha: str, test_path: str, max_files: int = 12,
+) -> dict[str, Any]:
+    """Fetch applicable conftest.py files, nearest directory first, at the failed SHA."""
+    parent = PurePosixPath(test_path).parent
+    candidates: list[str] = []
+    while str(parent) not in {".", ""} and len(candidates) < max_files:
+        candidate = str(parent / "conftest.py")
+        if candidate not in candidates:
+            candidates.append(candidate)
+        parent = parent.parent
+    if len(candidates) < max_files and "conftest.py" not in candidates:
+        candidates.append("conftest.py")
+
+    sources: list[dict[str, str]] = []
+    files: list[dict[str, str]] = []
+    for path in candidates:
+        try:
+            payload = request_json(
+                f"/repos/{full_name}/contents/{quote(path, safe='/')}", token,
+                {"ref": ref_sha},
+            )
+        except GitHubAPIError as exc:
+            message = str(exc)
+            if "HTTP 404:" in message:
+                files.append({"path": path, "status": "not_found"})
+                continue
+            files.append({"path": path, "status": "failed", "error": redact_sensitive_text(message)})
+            continue
+        if not isinstance(payload, dict) or payload.get("encoding") != "base64":
+            files.append({"path": path, "status": "unavailable"})
+            continue
+        if payload.get("size", 0) > 512 * 1024:
+            files.append({"path": path, "status": "too_large"})
+            continue
+        encoded = payload.get("content")
+        if not isinstance(encoded, str):
+            files.append({"path": path, "status": "unavailable"})
+            continue
+        try:
+            source = base64.b64decode(encoded, validate=False).decode("utf-8", errors="replace")
+        except (ValueError, UnicodeError):
+            files.append({"path": path, "status": "decode_failed"})
+            continue
+        sources.append({"path": path, "source": source})
+        files.append({"path": path, "status": "available"})
+    status = "retrieved" if sources else "not_found"
+    if any(item["status"] not in {"available", "not_found"} for item in files):
+        status = "partial" if sources else "failed"
+    return {"status": status, "sources": sources, "files": files, "execution": "not_executed"}
+
+
 def fetch_source_contexts(
     full_name: str, token: str, ref_sha: str,
     log_excerpts: list[dict[str, Any]], context_lines: int = 8,
@@ -368,6 +422,9 @@ def fetch_source_contexts(
         source_url = f"https://github.com/{full_name}/blob/{ref_sha}/{quote(path, safe='/')}#L{line_number}"
         source_analysis = None
         scope_contexts = None
+        fixture_contexts = None
+        fixture_context_status = "not_applicable"
+        fixture_source_files: list[dict[str, str]] = []
         context_role = "stack_trace_source"
         if path.endswith(".py"):
             source_analysis = analyze_python_source(path, source, line_number)
@@ -385,6 +442,34 @@ def fetch_source_contexts(
                     )
                     scope_contexts = extract_python_symbol_contexts(path, source, seeds)
                     scope_contexts = redact_context_excerpts(scope_contexts)
+                    if _is_test_source_path(path) and scopes[-1].get("kind") == "function":
+                        conftest_result = fetch_pytest_conftest_sources(
+                            full_name, token, ref_sha, path,
+                        )
+                        fixture_source_files = conftest_result["files"]
+                        fixture_contexts = extract_python_fixture_contexts(
+                            path, source, scopes[-1]["name"], conftest_result["sources"],
+                        )
+                        fixture_contexts = redact_context_excerpts(fixture_contexts)
+                        for fixture_symbol in fixture_contexts.get("symbols", []):
+                            fixture_path = fixture_symbol.get("path")
+                            if isinstance(fixture_path, str):
+                                fixture_symbol["source_url"] = (
+                                    f"https://github.com/{full_name}/blob/{ref_sha}/{quote(fixture_path, safe='/')}#L{fixture_symbol.get('line', 1)}"
+                                )
+                        fixture_context_status = conftest_result["status"]
+                        if fixture_contexts.get("status") in {"parsed", "partial", "partial_source_errors"}:
+                            fixture_context_status = (
+                                "partial"
+                                if conftest_result["status"] == "partial"
+                                or fixture_contexts.get("status") in {"partial", "partial_source_errors"}
+                                or fixture_contexts.get("source_errors")
+                                else "retrieved"
+                            )
+                        elif fixture_contexts.get("status") == "unresolved_fixtures":
+                            fixture_context_status = "unresolved_fixtures"
+                        elif fixture_contexts.get("status") == "no_matching_fixtures" and conftest_result["status"] == "retrieved":
+                            fixture_context_status = "no_matching_fixtures"
         contexts.append({
             **location, "status": "available", "start_line": start,
             "end_line": end, "source_url": source_url,
@@ -392,6 +477,9 @@ def fetch_source_contexts(
             "context_role": context_role,
             "source_analysis": source_analysis,
             "scope_contexts": scope_contexts,
+            "fixture_contexts": fixture_contexts,
+            "fixture_context_status": fixture_context_status,
+            "fixture_source_files": fixture_source_files,
         })
     return contexts
 
@@ -1176,6 +1264,22 @@ def render_markdown(report: dict[str, Any]) -> str:
                         lines.append(f"- Complete local scope evidence: {scope_contexts.get('status', 'unavailable')} (syntax only; not executed)")
                         for symbol in scope_contexts.get("symbols", []):
                             lines.extend(["", f"**{source_context.get('context_role', 'source')} scope: `{symbol.get('name')}` ({symbol.get('kind')}, lines {symbol.get('line')}-{symbol.get('end_line')})**", "", "```python", symbol.get("excerpt", ""), "```"])
+                    fixture_contexts = source_context.get("fixture_contexts") or {}
+                    if isinstance(fixture_contexts, dict) and fixture_contexts.get("status") not in {None, "unavailable"}:
+                        lines.append(f"- Cross-file pytest fixture evidence: {source_context.get('fixture_context_status', fixture_contexts.get('status'))} (syntax only; not executed)")
+                        for fixture in fixture_contexts.get("symbols", []):
+                            if fixture.get("fixture_autouse"):
+                                fixture_kind = "autouse fixture"
+                            elif fixture.get("symbol_role") == "fixture":
+                                fixture_kind = "requested/dependency fixture"
+                            else:
+                                fixture_kind = "fixture helper"
+                            lines.extend(["", f"Pytest fixture: {fixture.get('fixture_name') or fixture.get('name')} from {fixture.get('path')} ({fixture_kind})"])
+                            if fixture.get("source_url"):
+                                lines.append(f"- Source: {fixture['source_url']}")
+                            lines.extend(["", f"{chr(96) * 3}python", fixture.get("excerpt", ""), f"{chr(96) * 3}"])
+                        if fixture_contexts.get("unresolved_fixtures"):
+                            lines.append(f"- Fixture references not resolved in inspected test/conftest sources: {', '.join(fixture_contexts['unresolved_fixtures'])}")
                     analysis = source_context.get("source_analysis")
                     if isinstance(analysis, dict):
                         lines.append(f"- Python source analysis: {analysis.get('status')} (syntax only; not executed)")

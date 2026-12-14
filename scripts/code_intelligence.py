@@ -263,3 +263,156 @@ def extract_python_symbol_contexts(
         "symbols": contexts, "symbols_truncated": truncated,
         "requested_symbols": list(dict.fromkeys(symbol_names)),
     }
+
+
+def extract_python_fixture_contexts(
+    test_path: str,
+    test_source: str,
+    test_function: str,
+    fixture_sources: list[dict[str, str]],
+    *,
+    max_symbols: int = 30,
+    max_context_chars: int = 24000,
+) -> dict[str, Any]:
+    """Resolve pytest fixtures from applicable conftest files without executing code.
+
+    fixture_sources must be ordered from the test's nearest directory toward
+    the repository root. The first definition of a fixture name wins.
+    """
+    result: dict[str, Any] = {
+        "status": "unavailable", "execution": "not_executed",
+        "symbols": [], "symbols_truncated": False,
+        "requested_fixtures": [], "autouse_fixtures": [],
+    }
+    if not _safe_relative_path(test_path):
+        return {**result, "status": "rejected_unsafe_path"}
+    try:
+        test_tree = ast.parse(test_source, filename=test_path)
+    except (SyntaxError, TypeError) as exc:
+        return {**result, "status": "syntax_error",
+                "syntax_error": {"message": str(exc)}}
+
+    test_node = next((node for node in ast.walk(test_tree)
+                      if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                      and node.name == test_function), None)
+    if test_node is None:
+        return {**result, "status": "test_scope_not_found"}
+    requested = [arg.arg for arg in (
+        list(test_node.args.posonlyargs) + list(test_node.args.args)
+        + list(test_node.args.kwonlyargs)
+    ) if arg.arg not in {"self", "cls", "request"}]
+
+    definitions: dict[str, dict[str, Any]] = {}
+    all_fixture_functions: dict[tuple[str, str], tuple[str, bool]] = {}
+    source_errors: list[dict[str, str]] = []
+    ordered_sources = [{"path": test_path, "source": test_source}, *fixture_sources]
+    for item in ordered_sources:
+        path, source = item.get("path"), item.get("source")
+        if not isinstance(path, str) or not _safe_relative_path(path) or not isinstance(source, str):
+            continue
+        try:
+            tree = ast.parse(source, filename=path)
+        except SyntaxError as exc:
+            source_errors.append({"path": path, "status": "syntax_error", "message": exc.msg})
+            continue
+        pytest_aliases: set[str] = set()
+        fixture_aliases = set()
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "pytest":
+                        pytest_aliases.add(alias.asname or "pytest")
+            elif isinstance(node, ast.ImportFrom) and node.module == "pytest":
+                for alias in node.names:
+                    if alias.name == "fixture":
+                        fixture_aliases.add(alias.asname or alias.name)
+        for node in tree.body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            fixture_options = None
+            for decorator in node.decorator_list:
+                target = decorator.func if isinstance(decorator, ast.Call) else decorator
+                is_fixture = False
+                if isinstance(target, ast.Name) and target.id in fixture_aliases:
+                    is_fixture = True
+                elif (isinstance(target, ast.Attribute) and target.attr == "fixture"
+                      and isinstance(target.value, ast.Name) and target.value.id in pytest_aliases):
+                    is_fixture = True
+                if is_fixture:
+                    fixture_options = decorator.keywords if isinstance(decorator, ast.Call) else []
+                    break
+            if fixture_options is None:
+                continue
+            fixture_name = node.name
+            autouse = False
+            for keyword in fixture_options:
+                if keyword.arg == "name" and isinstance(keyword.value, ast.Constant) and isinstance(keyword.value.value, str):
+                    fixture_name = keyword.value.value
+                elif keyword.arg == "autouse" and isinstance(keyword.value, ast.Constant):
+                    autouse = keyword.value.value is True
+            arguments = [arg.arg for arg in (
+                list(node.args.posonlyargs) + list(node.args.args)
+                + list(node.args.kwonlyargs)
+            ) if arg.arg not in {"self", "cls", "request"}]
+            all_fixture_functions[(path, node.name)] = (fixture_name, autouse)
+            definitions.setdefault(fixture_name, {
+                "path": path, "source": source, "function": node.name,
+                "dependencies": arguments, "autouse": autouse,
+            })
+
+    autouse_names = [name for name, definition in definitions.items() if definition["autouse"]]
+    pending = list(dict.fromkeys(requested + autouse_names))
+    visited: set[str] = set()
+    seen_symbols: set[tuple[str, str, int]] = set()
+    function_fixtures = all_fixture_functions
+    contexts: list[dict[str, Any]] = []
+    total_chars = 0
+    while pending and len(contexts) < max_symbols:
+        fixture_name = pending.pop(0)
+        if fixture_name in visited:
+            continue
+        visited.add(fixture_name)
+        definition = definitions.get(fixture_name)
+        if definition is None:
+            continue
+        extracted = extract_python_symbol_contexts(
+            definition["path"], definition["source"], [definition["function"]],
+            max_symbols=max_symbols, max_context_chars=max_context_chars,
+        )
+        for symbol in extracted.get("symbols", []):
+            identity = (definition["path"], symbol.get("name", ""), symbol.get("line", 0))
+            if identity in seen_symbols:
+                continue
+            fixture_identity = function_fixtures.get((definition["path"], symbol.get("name", "")))
+            if fixture_identity and fixture_identity[0] != fixture_name:
+                continue
+            excerpt = symbol.get("excerpt", "")
+            remaining = max_context_chars - total_chars
+            if remaining <= 0:
+                break
+            if len(excerpt) > remaining:
+                excerpt = excerpt[:remaining] + "\\n[definition excerpt truncated]"
+            seen_symbols.add(identity)
+            total_chars += len(excerpt)
+            contexts.append({
+                **symbol, "excerpt": excerpt, "path": definition["path"],
+                "fixture_name": fixture_identity[0] if fixture_identity else None,
+                "fixture_autouse": fixture_identity[1] if fixture_identity else False,
+                "symbol_role": "fixture" if fixture_identity else "fixture_helper",
+            })
+        pending.extend(name for name in definition["dependencies"] if name not in visited and name not in pending)
+        if total_chars >= max_context_chars:
+            break
+    unresolved = [name for name in requested if name not in definitions]
+    truncated = bool(pending) or len(contexts) >= max_symbols or total_chars >= max_context_chars
+    status = "parsed" if contexts else ("no_matching_fixtures" if not unresolved else "unresolved_fixtures")
+    if contexts and unresolved:
+        status = "partial"
+    if source_errors and not contexts:
+        status = "partial_source_errors"
+    return {
+        **result, "status": status, "symbols": contexts,
+        "symbols_truncated": truncated, "requested_fixtures": requested,
+        "autouse_fixtures": autouse_names, "unresolved_fixtures": unresolved,
+        "source_errors": source_errors,
+    }
