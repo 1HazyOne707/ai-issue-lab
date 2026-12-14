@@ -143,3 +143,9 @@ The PR Review Evidence Packet workflow is a deterministic, read-only collector. 
 The packet marks collection gaps rather than presenting incomplete evidence as complete. GitHub's pull-request-files API is capped at 300 files; GitHub may omit patches for binary or oversized files. The combined commit-status endpoint reports the latest status per context, not the complete status-event history. Only explicit closing-keyword references in the PR body are resolved; bare issue numbers are not treated as linked requirements.
 
 The initial workflow is intended for public target repositories readable by the workflow token. Private cross-repository access is not enabled. The packet's assessment status remains not_performed: evidence collection is not a correctness, security, or quality verdict.
+
+### Structured issue and pull-request triage
+
+The deterministic triage builder consumes existing Issue Analyzer reports or PR Review Evidence Packets and emits a versioned JSON/Markdown triage record. It separates lifecycle classifications, evidence-linked recommendations, unresolved linked work, and actions actually applied. Labels are preserved without assuming their meaning; missing or incomplete evidence remains unknown. The triage step makes no GitHub API requests and does not assign, label, comment, close, approve, or merge.
+
+See [the structured triage contract](docs/structured-triage.md) for the schema, supported classifications, recommendation rules, CLI usage, and limitations.
