@@ -271,9 +271,11 @@
         "1HazyOne707/ai-issue-lab:workflow_failure:48631930992:2026-12-10T19:45:45Z": "2026-12-11T00:50:32.192166+00:00",
         "1HazyOne707/ai-issue-lab:pull_request:6934602372:2026-12-11T01:36:03Z": "2026-12-11T15:53:37.121785+00:00",
         "1HazyOne707/ai-issue-lab:pull_request:6992120818:2026-12-14T04:18:58Z": "2026-12-14T04:34:35.418228+00:00",
-        "1HazyOne707/ai-issue-lab:workflow_failure:48684049196:2026-12-14T05:04:03Z": "2026-12-14T05:04:27.654265+00:00"
+        "1HazyOne707/ai-issue-lab:workflow_failure:48684049196:2026-12-14T05:04:03Z": "2026-12-14T05:04:27.654265+00:00",
+        "1HazyOne707/ai-issue-lab:pull_request:6992889178:2026-12-14T05:16:51Z": "2026-12-14T05:17:39.749406+00:00",
+        "1HazyOne707/ai-issue-lab:workflow_failure:48684049196:2026-12-14T05:17:22Z": "2026-12-14T05:17:43.989843+00:00"
       },
-      "last_successful_scan": "2026-12-14T05:04:22.975135+00:00"
+      "last_successful_scan": "2026-12-14T05:17:39.350325+00:00"
     },
     "1HazyOne707/ios-spacy-wheels": {
       "seen": {
@@ -447,14 +449,14 @@
       "last_successful_scan": "2026-12-14T04:35:06.761258+00:00"
     }
   },
-  "last_scan_at": "2026-12-14T05:04:27.654921+00:00",
+  "last_scan_at": "2026-12-14T05:17:43.990463+00:00",
   "incident_index": {
     "1HazyOne707/ai-issue-lab#48684049196": {
       "repository": "1HazyOne707/ai-issue-lab",
       "run_id": "48684049196",
-      "watcher_run_id": "49216677142",
-      "artifact_name": "repository-activity-49216677142",
-      "observed_at": "2026-12-14T05:04:27.654921+00:00"
+      "watcher_run_id": "49218286808",
+      "artifact_name": "repository-activity-49218286808",
+      "observed_at": "2026-12-14T05:17:43.990463+00:00"
     },
     "1HazyOne707/ai-issue-lab#48631931655": {
       "repository": "1HazyOne707/ai-issue-lab",
