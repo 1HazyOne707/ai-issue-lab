@@ -58,7 +58,7 @@ jobs:
 
       - name: Collect repository activity
         env:
-          GITHUB_TOKEN: ${{ secrets.WATCHER_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OWNER: ${{ github.event.inputs.owner || '1HazyOne707' }}
           LOOKBACK_HOURS: ${{ github.event.inputs.lookback_hours || '24' }}
           SELECTED_REPOSITORIES: ${{ github.event.inputs.repositories || vars.WATCHED_REPOSITORIES || '' }}
