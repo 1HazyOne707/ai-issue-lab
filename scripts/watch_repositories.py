@@ -16,7 +16,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
-from scripts.code_intelligence import analyze_python_source
+from scripts.code_intelligence import analyze_python_source, extract_python_symbol_contexts
 
 API_ROOT = "https://api.github.com"
 PAGE_SIZE = 100
@@ -354,15 +354,138 @@ def fetch_source_contexts(
         )[:12000]
         source_url = f"https://github.com/{full_name}/blob/{ref_sha}/{quote(path, safe='/')}#L{line_number}"
         source_analysis = None
+        scope_contexts = None
+        context_role = "stack_trace_source"
         if path.endswith(".py"):
             source_analysis = analyze_python_source(path, source, line_number)
+            if source_analysis.get("status") == "parsed":
+                scopes = source_analysis.get("scope") or []
+                if scopes:
+                    context_role = (
+                        "test_fixture" if _is_test_source_path(path)
+                        else "stack_trace_implementation"
+                    )
+                    seeds = [scopes[-1]["name"]]
+                    seeds.extend(
+                        item.get("name") for item in source_analysis.get("calls_in_innermost_scope", [])
+                        if isinstance(item, dict) and isinstance(item.get("name"), str)
+                    )
+                    scope_contexts = extract_python_symbol_contexts(path, source, seeds)
         contexts.append({
             **location, "status": "available", "start_line": start,
             "end_line": end, "source_url": source_url,
             "excerpt": redact_sensitive_text(excerpt),
+            "context_role": context_role,
             "source_analysis": source_analysis,
+            "scope_contexts": scope_contexts,
         })
     return contexts
+
+
+def _is_test_source_path(path: str) -> bool:
+    parts = PurePosixPath(path).parts
+    name = PurePosixPath(path).name
+    return any(part in {"test", "tests"} for part in parts) or name.startswith("test_") or name.endswith("_test.py")
+
+
+def fetch_pull_request_base_for_commit(
+    full_name: str, token: str, ref_sha: str, branch: str | None = None,
+) -> dict[str, Any] | None:
+    """Find the PR associated with a failed commit when no prior workflow success exists."""
+    payload = request_json(f"/repos/{full_name}/commits/{quote(ref_sha, safe='')}/pulls", token)
+    if not isinstance(payload, list):
+        raise GitHubAPIError("associated pull-request response was not a list")
+    candidates = []
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        base = item.get("base") or {}
+        head = item.get("head") or {}
+        base_repo = (base.get("repo") or {}).get("full_name")
+        if base_repo and base_repo.casefold() != full_name.casefold():
+            continue
+        if not isinstance(base.get("sha"), str) or not base.get("sha"):
+            continue
+        if branch and head.get("ref") != branch:
+            continue
+        candidates.append(item)
+    if not candidates and branch:
+        return fetch_pull_request_base_for_commit(full_name, token, ref_sha, None)
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item.get("state") != "open", item.get("number", 0)))
+    selected = candidates[0]
+    base, head = selected.get("base") or {}, selected.get("head") or {}
+    return {
+        "number": selected.get("number"), "url": selected.get("html_url"),
+        "state": selected.get("state"), "base_ref": base.get("ref"),
+        "base_sha": base.get("sha"), "head_ref": head.get("ref"),
+        "head_sha_at_collection": head.get("sha"),
+        "base_sha_semantics": "pull_request_base_at_collection_time",
+    }
+
+
+def fetch_implementation_contexts(
+    full_name: str, token: str, ref_sha: str,
+    changed_files: list[dict[str, Any]], test_contexts: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Fetch changed production modules and the local definitions reached from failing tests."""
+    seeds: list[str] = []
+    for context in test_contexts:
+        analysis = context.get("source_analysis") or {}
+        scopes = analysis.get("scope") or []
+        if scopes:
+            seeds.append(scopes[-1].get("name", ""))
+        seeds.extend(
+            item.get("name", "") for item in analysis.get("calls_in_innermost_scope", [])
+            if isinstance(item, dict)
+        )
+    seeds = list(dict.fromkeys(name for name in seeds if isinstance(name, str) and name))
+    results: list[dict[str, Any]] = []
+    candidates = [
+        item for item in changed_files
+        if isinstance(item.get("filename"), str)
+        and item["filename"].endswith(".py")
+        and not _is_test_source_path(item["filename"])
+    ][:12]
+    for item in candidates:
+        path = item["filename"]
+        record: dict[str, Any] = {
+            "path": path, "status": "unavailable", "source_url": item.get("blob_url"),
+            "changed_file_status": item.get("status"), "context_role": "production_implementation",
+        }
+        try:
+            payload = request_json(
+                f"/repos/{full_name}/contents/{quote(path, safe='/')}", token,
+                {"ref": ref_sha},
+            )
+            if not isinstance(payload, dict) or payload.get("encoding") != "base64":
+                raise GitHubAPIError(f"implementation source response was not base64 content: {path}")
+            if payload.get("size", 0) > 512 * 1024:
+                record["status"] = "too_large"
+                results.append(record)
+                continue
+            encoded = payload.get("content")
+            if not isinstance(encoded, str):
+                raise GitHubAPIError(f"implementation source response omitted content: {path}")
+            source = base64.b64decode(encoded, validate=False).decode("utf-8", errors="replace")
+            analysis = extract_python_symbol_contexts(path, source, seeds)
+            record.update({
+                "status": analysis.get("status"),
+                "source_url": payload.get("html_url") or record["source_url"],
+                "symbols": [
+                    {**symbol, "excerpt": redact_sensitive_text(symbol.get("excerpt", ""))}
+                    for symbol in analysis.get("symbols", [])
+                ],
+                "symbols_truncated": analysis.get("symbols_truncated", False),
+                "requested_symbols": analysis.get("requested_symbols", seeds),
+                "execution": "not_executed",
+            })
+        except (GitHubAPIError, ValueError, UnicodeError) as exc:
+            record["status"] = "failed"
+            record["error"] = redact_sensitive_text(str(exc))
+        results.append(record)
+    return results
 
 
 def fetch_test_candidates(
@@ -555,25 +678,54 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
         incident["logs_status"] = "not_attempted"
         incident["evidence_errors"].append(f"failed job details: {exc}")
     incident["commit_comparison"] = None
+    incident["commit_comparison_status"] = "not_attempted"
+    incident["comparison_basis"] = "unavailable"
+    incident["pull_request_context"] = None
+    incident["pull_request_context_status"] = "not_attempted"
     incident["source_contexts"] = []
     incident["source_context_status"] = "not_attempted"
     incident["test_candidates"] = None
     incident["test_candidate_status"] = "not_attempted"
+    incident["implementation_contexts"] = []
+    incident["implementation_context_status"] = "not_attempted"
     try:
         incident["previous_successful_run"] = fetch_previous_successful_run(full_name, token, run)
         incident["comparison_status"] = "matched" if incident["previous_successful_run"] else "no_prior_successful_run_found"
         previous = incident["previous_successful_run"]
-        if previous and previous.get("head_sha") and incident.get("head_sha"):
+        comparison_base_sha = None
+        if previous and previous.get("head_sha"):
+            comparison_base_sha = str(previous["head_sha"])
+            incident["comparison_basis"] = "previous_successful_run"
+        elif incident.get("head_sha"):
+            try:
+                incident["pull_request_context"] = fetch_pull_request_base_for_commit(
+                    full_name, token, str(incident["head_sha"]), run.get("head_branch"),
+                )
+                if incident["pull_request_context"]:
+                    incident["pull_request_context_status"] = "retrieved"
+                    comparison_base_sha = incident["pull_request_context"].get("base_sha")
+                    incident["comparison_basis"] = "pull_request_base_at_collection_time"
+                else:
+                    incident["pull_request_context_status"] = "not_found"
+            except GitHubAPIError as exc:
+                incident["pull_request_context_status"] = "failed"
+                incident["evidence_errors"].append(f"associated pull request lookup: {exc}")
+        else:
+            incident["pull_request_context_status"] = "unavailable_missing_failed_sha"
+
+        if comparison_base_sha and incident.get("head_sha"):
             try:
                 incident["commit_comparison"] = fetch_commit_comparison(
-                    full_name, token, str(previous["head_sha"]), str(incident["head_sha"]),
+                    full_name, token, comparison_base_sha, str(incident["head_sha"]),
                 )
                 incident["commit_comparison_status"] = incident["commit_comparison"]["files_status"]
             except GitHubAPIError as exc:
                 incident["commit_comparison_status"] = "failed"
-                incident["evidence_errors"].append(f"commit diff since previous success: {exc}")
+                label = "commit diff since previous success" if previous else "commit diff against pull-request base"
+                incident["evidence_errors"].append(f"{label}: {exc}")
         else:
-            incident["commit_comparison_status"] = "unavailable_missing_sha"
+            incident["commit_comparison_status"] = "unavailable_no_comparison_base"
+
         changed_files = (incident.get("commit_comparison") or {}).get("files", [])
         if incident.get("head_sha") and changed_files:
             try:
@@ -586,6 +738,7 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
                 incident["evidence_errors"].append(f"test candidate discovery: {exc}")
         else:
             incident["test_candidate_status"] = "unavailable_no_changed_files_or_failed_sha"
+
         if incident.get("head_sha") and incident.get("log_excerpts"):
             try:
                 incident["source_contexts"] = fetch_source_contexts(
@@ -599,6 +752,24 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
                 incident["evidence_errors"].append(f"source context at failed commit: {exc}")
         else:
             incident["source_context_status"] = "no_log_excerpts_or_failed_sha"
+
+        if incident.get("head_sha") and changed_files:
+            try:
+                incident["implementation_contexts"] = fetch_implementation_contexts(
+                    full_name, token, str(incident["head_sha"]), changed_files,
+                    incident["source_contexts"],
+                )
+                implementation_symbols = sum(
+                    len(item.get("symbols", [])) for item in incident["implementation_contexts"]
+                )
+                incident["implementation_context_status"] = (
+                    "retrieved" if implementation_symbols else "no_matching_symbols"
+                )
+            except GitHubAPIError as exc:
+                incident["implementation_context_status"] = "failed"
+                incident["evidence_errors"].append(f"production implementation context: {exc}")
+        else:
+            incident["implementation_context_status"] = "unavailable_no_changed_files_or_failed_sha"
     except GitHubAPIError as exc:
         incident["comparison_status"] = "failed"
         incident["commit_comparison_status"] = "not_attempted"
@@ -959,7 +1130,9 @@ def render_markdown(report: dict[str, Any]) -> str:
                               f"- Log collection: {incident.get('logs_status', 'unknown')}",
                               f"- Log excerpts: {len(incident.get('log_excerpts', []))}",
                               f"- Previous successful run: {(incident.get('previous_successful_run') or {}).get('url') or 'not found'}",
-                              f"- Commit diff status: {incident.get('commit_comparison_status', 'not_attempted')}"])
+                              f"- Commit diff status: {incident.get('commit_comparison_status', 'not_attempted')}",
+                              f"- Comparison basis: {incident.get('comparison_basis', 'unavailable')}",
+                              f"- Associated pull request: {(incident.get('pull_request_context') or {}).get('url') or incident.get('pull_request_context_status', 'not_attempted')}"])
                 commit_comparison = incident.get("commit_comparison")
                 if isinstance(commit_comparison, dict):
                     lines.extend([f"- Commit comparison: {commit_comparison.get('url') or 'URL unavailable'}",
@@ -987,6 +1160,11 @@ def render_markdown(report: dict[str, Any]) -> str:
                         lines.append(f"- File: {source_context['source_url']}")
                     if source_context.get("excerpt"):
                         lines.extend(["", "```text", source_context["excerpt"], "```"])
+                    scope_contexts = source_context.get("scope_contexts") or {}
+                    if isinstance(scope_contexts, dict):
+                        lines.append(f"- Complete local scope evidence: {scope_contexts.get('status', 'unavailable')} (syntax only; not executed)")
+                        for symbol in scope_contexts.get("symbols", []):
+                            lines.extend(["", f"**{source_context.get('context_role', 'source')} scope: `{symbol.get('name')}` ({symbol.get('kind')}, lines {symbol.get('line')}-{symbol.get('end_line')})**", "", "```python", symbol.get("excerpt", ""), "```"])
                     analysis = source_context.get("source_analysis")
                     if isinstance(analysis, dict):
                         lines.append(f"- Python source analysis: {analysis.get('status')} (syntax only; not executed)")
@@ -1002,6 +1180,13 @@ def render_markdown(report: dict[str, Any]) -> str:
                         if analysis.get("syntax_error"):
                             error = analysis["syntax_error"]
                             lines.append(f"  - Syntax error: {error['message']} (line {error['line']})")
+                lines.append(f"- Production implementation context: {incident.get('implementation_context_status', 'not_attempted')} (syntax only; not executed)")
+                for implementation in incident.get("implementation_contexts", []):
+                    lines.extend(["", f"**Production implementation: `{implementation.get('path')}` ({implementation.get('status')})**"])
+                    if implementation.get("source_url"):
+                        lines.append(f"- File: {implementation['source_url']}")
+                    for symbol in implementation.get("symbols", []):
+                        lines.extend(["", f"**Implementation scope: `{symbol.get('name')}` ({symbol.get('kind')}, lines {symbol.get('line')}-{symbol.get('end_line')})**", "", "```python", symbol.get("excerpt", ""), "```"])
                 for job in incident.get("failed_jobs", []):
                     lines.append(f"- Failed job: {job.get('name')} ({job.get('url') or 'URL unavailable'})")
                     for step in job.get("failed_steps", []):

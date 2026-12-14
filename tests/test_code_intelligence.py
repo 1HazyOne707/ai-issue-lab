@@ -1,6 +1,6 @@
 import unittest
 
-from scripts.code_intelligence import analyze_python_source
+from scripts.code_intelligence import analyze_python_source, extract_python_symbol_contexts
 
 
 class CodeIntelligenceTests(unittest.TestCase):
@@ -12,6 +12,50 @@ class CodeIntelligenceTests(unittest.TestCase):
         self.assertEqual([item["name"] for item in result["scope"]], ["Worker", "run"])
         self.assertEqual([item["module"] for item in result["imports"]], ["os", "pathlib"])
         self.assertEqual([item["name"] for item in result["calls_in_innermost_scope"]], ["Path", "fspath"])
+
+    def test_extracts_complete_test_scope_and_transitive_local_helpers(self):
+        source = '''def build_record(packet):
+    return classify(packet)
+
+def classify(packet):
+    return normalize(packet)
+
+def normalize(packet):
+    return packet.get("state")
+
+def make_fixture():
+    return {"state": "open"}
+
+def test_behavior():
+    packet = make_fixture()
+    return build_record(packet)
+'''
+        result = extract_python_symbol_contexts(
+            "tests/test_behavior.py", source, ["test_behavior"],
+        )
+        self.assertEqual(result["status"], "parsed")
+        self.assertEqual(
+            [item["name"] for item in result["symbols"]],
+            ["test_behavior", "make_fixture", "build_record", "classify", "normalize"],
+        )
+        self.assertIn("packet = make_fixture()", result["symbols"][0]["excerpt"])
+        self.assertIn("return packet.get", result["symbols"][-1]["excerpt"])
+        self.assertEqual(result["execution"], "not_executed")
+
+    def test_symbol_context_extraction_follows_injected_fixture_parameters(self):
+        source = "def database_fixture():\n    return object()\n\ndef test_query(database_fixture):\n    return database_fixture\n"
+        result = extract_python_symbol_contexts("tests/test_query.py", source, ["test_query"])
+        self.assertEqual([item["name"] for item in result["symbols"]], ["test_query", "database_fixture"])
+
+    def test_symbol_context_extraction_includes_referenced_module_constants(self):
+        source = "PATTERN = compile(\"x\")\n\ndef classify(value):\n    return PATTERN.search(value)\n"
+        result = extract_python_symbol_contexts("src/triage.py", source, ["classify"])
+        self.assertEqual([item["name"] for item in result["symbols"]], ["classify", "PATTERN"])
+        self.assertIn("PATTERN = compile", result["symbols"][1]["excerpt"])
+
+    def test_symbol_context_extraction_rejects_unsafe_paths(self):
+        result = extract_python_symbol_contexts("../outside.py", "def f(): pass", ["f"])
+        self.assertEqual(result["status"], "rejected_unsafe_path")
 
     def test_reports_syntax_error_without_executing_source(self):
         result = analyze_python_source("src/broken.py", "def broken(:\n    pass\n", 1)

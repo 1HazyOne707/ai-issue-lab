@@ -101,3 +101,165 @@ def analyze_python_source(path: str, source: str, line: int) -> dict[str, Any]:
         "calls_in_innermost_scope": relevant_calls[:MAX_CALLS],
         "calls_truncated": len(relevant_calls) > MAX_CALLS,
     }
+
+
+def extract_python_symbol_contexts(
+    path: str,
+    source: str,
+    symbol_names: list[str],
+    *,
+    max_symbols: int = 20,
+    max_context_chars: int = 24000,
+) -> dict[str, Any]:
+    """Return bounded full definitions reachable from named local Python symbols.
+
+    This is syntax-only evidence collection. It does not import, evaluate, or execute
+    repository code. Only definitions in the supplied file are followed.
+    """
+    result: dict[str, Any] = {
+        "language": "python", "path": path, "status": "unavailable",
+        "execution": "not_executed", "symbols": [], "symbols_truncated": False,
+    }
+    if not _safe_relative_path(path):
+        return {**result, "status": "rejected_unsafe_path"}
+    if not isinstance(source, str) or len(source.encode("utf-8")) > MAX_SOURCE_BYTES:
+        return {**result, "status": "source_too_large_or_invalid"}
+    try:
+        tree = ast.parse(source, filename=path)
+    except SyntaxError as exc:
+        return {**result, "status": "syntax_error",
+                "syntax_error": {"message": exc.msg, "line": exc.lineno, "offset": exc.offset}}
+
+    lines = source.splitlines()
+    definitions: dict[str, list[ast.AST]] = {}
+
+    class DefinitionCollector(ast.NodeVisitor):
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            definitions.setdefault(node.name, []).append(node)
+            self.generic_visit(node)
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            definitions.setdefault(node.name, []).append(node)
+            self.generic_visit(node)
+
+    DefinitionCollector().visit(tree)
+    for statement in tree.body:
+        targets: list[ast.AST] = []
+        if isinstance(statement, ast.Assign):
+            targets = statement.targets
+        elif isinstance(statement, ast.AnnAssign):
+            targets = [statement.target]
+        for target in targets:
+            if isinstance(target, ast.Name):
+                definitions.setdefault(target.id, []).append(statement)
+
+    def local_calls(node: ast.AST) -> list[str]:
+        names: list[str] = []
+
+        class CallCollector(ast.NodeVisitor):
+            def visit_FunctionDef(self, child: ast.FunctionDef) -> None:
+                if child is node:
+                    for statement in child.body:
+                        self.visit(statement)
+
+            visit_AsyncFunctionDef = visit_FunctionDef
+
+            def visit_Lambda(self, child: ast.Lambda) -> None:
+                self.visit(child.body)
+
+            def visit_ClassDef(self, child: ast.ClassDef) -> None:
+                if child is node:
+                    for statement in child.body:
+                        self.visit(statement)
+
+            def visit_Call(self, child: ast.Call) -> None:
+                if isinstance(child.func, ast.Name):
+                    names.append(child.func.id)
+                elif isinstance(child.func, ast.Attribute):
+                    names.append(child.func.attr)
+                self.generic_visit(child)
+
+        collector = CallCollector()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for statement in node.body:
+                collector.visit(statement)
+        return list(dict.fromkeys(names))
+
+    def local_references(node: ast.AST) -> list[str]:
+        names: list[str] = []
+
+        class ReferenceCollector(ast.NodeVisitor):
+            def visit_FunctionDef(self, child: ast.FunctionDef) -> None:
+                if child is node:
+                    for statement in child.body:
+                        self.visit(statement)
+
+            visit_AsyncFunctionDef = visit_FunctionDef
+
+            def visit_ClassDef(self, child: ast.ClassDef) -> None:
+                if child is node:
+                    for statement in child.body:
+                        self.visit(statement)
+
+            def visit_Name(self, child: ast.Name) -> None:
+                if isinstance(child.ctx, ast.Load):
+                    names.append(child.id)
+
+        collector = ReferenceCollector()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            arguments = (
+                list(node.args.posonlyargs) + list(node.args.args)
+                + list(node.args.kwonlyargs)
+            )
+            if node.args.vararg is not None:
+                arguments.append(node.args.vararg)
+            if node.args.kwarg is not None:
+                arguments.append(node.args.kwarg)
+            names.extend(argument.arg for argument in arguments)
+            for statement in node.body:
+                collector.visit(statement)
+        elif isinstance(node, ast.ClassDef):
+            for statement in node.body:
+                collector.visit(statement)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            collector.visit(node.value)
+        return list(dict.fromkeys(names))
+
+    pending = list(dict.fromkeys(name for name in symbol_names if isinstance(name, str) and name))
+    visited: set[tuple[str, int]] = set()
+    contexts: list[dict[str, Any]] = []
+    total_chars = 0
+    while pending and len(contexts) < max_symbols:
+        name = pending.pop(0)
+        for node in definitions.get(name, []):
+            identity = (name, getattr(node, "lineno", 0))
+            if identity in visited:
+                continue
+            visited.add(identity)
+            start = max(1, int(getattr(node, "lineno", 1)))
+            end = min(len(lines), int(getattr(node, "end_lineno", start)))
+            excerpt = "\n".join(f"{number}: {lines[number - 1]}" for number in range(start, end + 1))
+            remaining = max_context_chars - total_chars
+            if remaining <= 0:
+                return {**result, "status": "partial_limit", "symbols": contexts,
+                        "symbols_truncated": True}
+            if len(excerpt) > remaining:
+                excerpt = excerpt[:remaining] + "\n[definition excerpt truncated]"
+            total_chars += len(excerpt)
+            calls = local_calls(node)
+            contexts.append({
+                "name": name, "kind": type(node).__name__, "line": start,
+                "end_line": end, "calls": calls, "excerpt": excerpt,
+            })
+            dependencies = calls + local_references(node)
+            pending.extend(name for name in dependencies if name in definitions and name not in pending)
+            if total_chars >= max_context_chars:
+                break
+    truncated = bool(pending) or len(contexts) >= max_symbols
+    return {
+        **result, "status": "parsed" if contexts else "no_matching_symbols",
+        "symbols": contexts, "symbols_truncated": truncated,
+        "requested_symbols": list(dict.fromkeys(symbol_names)),
+    }
