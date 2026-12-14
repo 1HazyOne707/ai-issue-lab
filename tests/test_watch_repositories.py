@@ -680,6 +680,30 @@ class RepositoryWatcherTests(unittest.TestCase):
         )
         self.assertIn("return {", contexts[0]["scope_contexts"]["symbols"][1]["excerpt"])
 
+    def test_fetch_source_contexts_redacts_secrets_in_complete_scope_contexts(self):
+        import base64
+        secret_token = "ghp_" + "S" * 36
+        source = (
+            "def make_packet():\n"
+            f"    return {{'token': '{secret_token}'}}\n\n"
+            "def test_failure():\n"
+            "    packet = make_packet()\n"
+            "    assert packet['token']\n"
+        )
+        payload = {"encoding": "base64", "size": len(source),
+                   "content": base64.b64encode(source.encode()).decode()}
+        excerpts = [{"job": "tests", "step": "pytest",
+                     "excerpt": 'File "/home/runner/work/project/project/tests/test_sample.py", line 5, in test_failure'}]
+        with patch.object(watch_repositories, "request_json", return_value=payload):
+            contexts = watch_repositories.fetch_source_contexts(
+                "acme/project", "token", "failed-sha", excerpts,
+            )
+        scope_symbols = contexts[0]["scope_contexts"]["symbols"]
+        combined_scope_excerpt = "\n".join(item["excerpt"] for item in scope_symbols)
+        self.assertNotIn(secret_token, combined_scope_excerpt)
+        self.assertIn("[REDACTED]", combined_scope_excerpt)
+        self.assertIn("make_packet", [item["name"] for item in scope_symbols])
+
     def test_fetch_implementation_contexts_follows_test_calls_into_changed_module(self):
         import base64
         source = (

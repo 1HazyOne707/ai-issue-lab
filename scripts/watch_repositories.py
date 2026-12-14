@@ -171,6 +171,19 @@ def redact_sensitive_text(value: str) -> str:
     return redacted
 
 
+def redact_context_excerpts(value: Any) -> Any:
+    """Recursively redact source excerpts before structured context is persisted."""
+    if isinstance(value, dict):
+        return {
+            key: redact_sensitive_text(item) if key == "excerpt" and isinstance(item, str)
+            else redact_context_excerpts(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [redact_context_excerpts(item) for item in value]
+    return value
+
+
 def extract_failed_log_excerpts(archive: bytes, failed_jobs: list[dict[str, Any]]) -> list[dict[str, str]]:
     """Extract bounded, redacted excerpts from GitHub's plain-text job logs.
 
@@ -371,6 +384,7 @@ def fetch_source_contexts(
                         if isinstance(item, dict) and isinstance(item.get("name"), str)
                     )
                     scope_contexts = extract_python_symbol_contexts(path, source, seeds)
+                    scope_contexts = redact_context_excerpts(scope_contexts)
         contexts.append({
             **location, "status": "available", "start_line": start,
             "end_line": end, "source_url": source_url,
@@ -473,10 +487,7 @@ def fetch_implementation_contexts(
             record.update({
                 "status": analysis.get("status"),
                 "source_url": payload.get("html_url") or record["source_url"],
-                "symbols": [
-                    {**symbol, "excerpt": redact_sensitive_text(symbol.get("excerpt", ""))}
-                    for symbol in analysis.get("symbols", [])
-                ],
+                "symbols": redact_context_excerpts(analysis.get("symbols", [])),
                 "symbols_truncated": analysis.get("symbols_truncated", False),
                 "requested_symbols": analysis.get("requested_symbols", seeds),
                 "execution": "not_executed",
