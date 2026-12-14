@@ -272,7 +272,7 @@
         "1HazyOne707/ai-issue-lab:pull_request:6934602372:2026-12-11T01:36:03Z": "2026-12-11T15:53:37.121785+00:00",
         "1HazyOne707/ai-issue-lab:pull_request:6992120818:2026-12-14T04:18:58Z": "2026-12-14T04:34:35.418228+00:00"
       },
-      "last_successful_scan": "2026-12-14T04:34:34.844949+00:00"
+      "last_successful_scan": "2026-12-14T04:56:26.531770+00:00"
     },
     "1HazyOne707/ios-spacy-wheels": {
       "seen": {
@@ -446,7 +446,7 @@
       "last_successful_scan": "2026-12-14T04:35:06.761258+00:00"
     }
   },
-  "last_scan_at": "2026-12-14T04:35:08.093368+00:00",
+  "last_scan_at": "2026-12-14T04:56:30.029922+00:00",
   "incident_index": {
     "1HazyOne707/ai-issue-lab#48631931655": {
       "repository": "1HazyOne707/ai-issue-lab",
