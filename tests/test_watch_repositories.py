@@ -656,6 +656,153 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertEqual([scope["name"] for scope in analysis["scope"]], ["Worker", "run"])
         self.assertEqual(analysis["execution"], "not_executed")
 
+    def test_fetch_source_contexts_includes_complete_test_and_fixture_scopes(self):
+        import base64
+        source = (
+            "def make_packet():\n"
+            "    return {\"state\": \"open\"}\n\n"
+            "def test_failure():\n"
+            "    packet = make_packet()\n"
+            "    assert packet[\"state\"] == \"closed\"\n"
+        )
+        payload = {"encoding": "base64", "size": len(source),
+                   "content": base64.b64encode(source.encode()).decode()}
+        excerpts = [{"job": "tests", "step": "pytest",
+                     "excerpt": 'File "/home/runner/work/project/project/tests/test_sample.py", line 5, in test_failure'}]
+        with patch.object(watch_repositories, "request_json", return_value=payload):
+            contexts = watch_repositories.fetch_source_contexts(
+                "acme/project", "token", "failed-sha", excerpts,
+            )
+        self.assertEqual(contexts[0]["context_role"], "test_fixture")
+        self.assertEqual(
+            [item["name"] for item in contexts[0]["scope_contexts"]["symbols"]],
+            ["test_failure", "make_packet"],
+        )
+        self.assertIn("return {", contexts[0]["scope_contexts"]["symbols"][1]["excerpt"])
+
+    def test_fetch_source_contexts_resolves_fixture_from_applicable_conftest(self):
+        import base64
+        test_source = "def test_failure(database):\n    assert database\n"
+        conftest_source = "import pytest\n@pytest.fixture\ndef database():\n    return build_database()\n\ndef build_database():\n    return object()\n"
+        def payload(source):
+            return {
+                "encoding": "base64", "size": len(source),
+                "content": base64.b64encode(source.encode()).decode(),
+            }
+        def fake_request(path, token, params=None):
+            if path.endswith("/tests/test_sample.py"):
+                return payload(test_source)
+            if path.endswith("/tests/conftest.py"):
+                return payload(conftest_source)
+            raise watch_repositories.GitHubAPIError("HTTP 404: Not Found")
+        excerpts = [{"job": "tests", "step": "pytest",
+                     "excerpt": 'File "/home/runner/work/project/project/tests/test_sample.py", line 2, in test_failure'}]
+        with patch.object(watch_repositories, "request_json", side_effect=fake_request):
+            contexts = watch_repositories.fetch_source_contexts(
+                "acme/project", "token", "failed-sha", excerpts,
+            )
+        self.assertEqual(contexts[0]["fixture_context_status"], "retrieved")
+        fixtures = contexts[0]["fixture_contexts"]["symbols"]
+        self.assertEqual(
+            [item["fixture_name"] for item in fixtures if item["symbol_role"] == "fixture"],
+            ["database"],
+        )
+        self.assertIn("tests/conftest.py", [item["path"] for item in fixtures])
+        self.assertIn("def build_database", "\n".join(item["excerpt"] for item in fixtures))
+
+    def test_fetch_source_contexts_redacts_secrets_in_complete_scope_contexts(self):
+        import base64
+        secret_token = "ghp_" + "S" * 36
+        source = (
+            "def make_packet():\n"
+            f"    return {{'token': '{secret_token}'}}\n\n"
+            "def test_failure():\n"
+            "    packet = make_packet()\n"
+            "    assert packet['token']\n"
+        )
+        payload = {"encoding": "base64", "size": len(source),
+                   "content": base64.b64encode(source.encode()).decode()}
+        excerpts = [{"job": "tests", "step": "pytest",
+                     "excerpt": 'File "/home/runner/work/project/project/tests/test_sample.py", line 5, in test_failure'}]
+        with patch.object(watch_repositories, "request_json", return_value=payload):
+            contexts = watch_repositories.fetch_source_contexts(
+                "acme/project", "token", "failed-sha", excerpts,
+            )
+        scope_symbols = contexts[0]["scope_contexts"]["symbols"]
+        combined_scope_excerpt = "\n".join(item["excerpt"] for item in scope_symbols)
+        self.assertNotIn(secret_token, combined_scope_excerpt)
+        self.assertIn("[REDACTED]", combined_scope_excerpt)
+        self.assertIn("make_packet", [item["name"] for item in scope_symbols])
+
+    def test_fetch_implementation_contexts_follows_test_calls_into_changed_module(self):
+        import base64
+        source = (
+            "def build_record(packet):\n"
+            "    return _classify(packet)\n\n"
+            "def _classify(packet):\n"
+            "    return _normalize(packet)\n\n"
+            "def _normalize(packet):\n"
+            "    return packet.get(\"state\")\n"
+        )
+        payload = {"encoding": "base64", "size": len(source),
+                   "content": base64.b64encode(source.encode()).decode(),
+                   "html_url": "https://github.com/acme/project/blob/failed/src/triage.py"}
+        test_contexts = [{"source_analysis": {
+            "scope": [{"name": "test_failure"}],
+            "calls_in_innermost_scope": [{"name": "build_record"}],
+        }}]
+        with patch.object(watch_repositories, "request_json", return_value=payload) as request:
+            contexts = watch_repositories.fetch_implementation_contexts(
+                "acme/project", "token", "failed-sha",
+                [{"filename": "src/triage.py", "status": "modified"}], test_contexts,
+            )
+        request.assert_called_once()
+        self.assertEqual(contexts[0]["context_role"], "production_implementation")
+        self.assertEqual(
+            [item["name"] for item in contexts[0]["symbols"]],
+            ["build_record", "_classify", "_normalize"],
+        )
+
+    def test_build_ci_incident_uses_pull_request_base_when_no_prior_success_exists(self):
+        run = {"id": 42, "workflow_id": 5, "head_sha": "failed-sha",
+               "head_branch": "feature", "created_at": "2026-12-07T10:00:00Z"}
+        comparison = {"files_status": "complete", "files": [
+            {"filename": "src/triage.py", "status": "modified"},
+            {"filename": "tests/test_triage.py", "status": "modified"},
+        ]}
+        test_contexts = [{"path": "tests/test_triage.py", "context_role": "test_fixture",
+                          "source_analysis": {"scope": [{"name": "test_failure"}],
+                          "calls_in_innermost_scope": [{"name": "build_record"}]}}]
+        implementation_contexts = [{"path": "src/triage.py", "symbols": [{"name": "build_record"}]}]
+        failed_job = {"id": 7, "name": "tests", "conclusion": "failure",
+                      "steps": [{"name": "pytest", "number": 2, "conclusion": "failure"}]}
+        with patch.object(watch_repositories, "fetch_workflow_jobs", return_value=[failed_job]), patch.object(
+            watch_repositories, "request_bytes", return_value=b"failed log"
+        ), patch.object(
+            watch_repositories, "extract_failed_log_excerpts",
+            return_value=[{"job": "tests", "step": "pytest", "excerpt": "failed", "status": "available"}],
+        ), patch.object(
+            watch_repositories, "fetch_previous_successful_run", return_value=None
+        ), patch.object(
+            watch_repositories, "fetch_pull_request_base_for_commit",
+            return_value={"number": 56, "url": "https://github.com/acme/project/pull/56", "base_sha": "base-sha"},
+        ), patch.object(
+            watch_repositories, "fetch_commit_comparison", return_value=comparison
+        ) as compare, patch.object(
+            watch_repositories, "fetch_test_candidates", return_value={"status": "complete", "matches": []}
+        ), patch.object(
+            watch_repositories, "fetch_source_contexts", return_value=test_contexts
+        ), patch.object(
+            watch_repositories, "fetch_implementation_contexts", return_value=implementation_contexts
+        ):
+            incident = watch_repositories.build_ci_incident("acme/project", "token", run)
+        compare.assert_called_once_with("acme/project", "token", "base-sha", "failed-sha")
+        self.assertEqual(incident["comparison_basis"], "pull_request_base_at_collection_time")
+        self.assertEqual(incident["pull_request_context_status"], "retrieved")
+        self.assertEqual(incident["source_contexts"][0]["context_role"], "test_fixture")
+        self.assertEqual(incident["implementation_context_status"], "retrieved")
+        self.assertEqual(incident["implementation_contexts"], implementation_contexts)
+
     def test_report_markdown_renders_commit_diff_and_source_context(self):
         report = {
             "owner": "acme", "generated_at": "2026-12-07T00:00:00Z", "repository_count": 1,
@@ -676,9 +823,26 @@ class RepositoryWatcherTests(unittest.TestCase):
                         }],
                     },
                     "source_context_status": "retrieved", "source_contexts": [{
-                        "path": "src/module.py", "line": 12,
-                        "source_url": "https://github.com/acme/project/blob/failed/src/module.py#L12",
-                        "excerpt": "12: raise RuntimeError()",
+                        "path": "tests/test_module.py", "line": 12, "context_role": "test_fixture",
+                        "source_url": "https://github.com/acme/project/blob/failed/tests/test_module.py#L12",
+                        "excerpt": "12: build_record(packet)",
+                        "scope_contexts": {"status": "parsed", "symbols": [{
+                            "name": "test_failure", "kind": "FunctionDef", "line": 10,
+                            "end_line": 14, "excerpt": "10: def test_failure():\n12: build_record(packet)",
+                        }]},
+                        "fixture_context_status": "retrieved",
+                        "fixture_contexts": {"status": "parsed", "symbols": [{
+                            "name": "database_fixture", "fixture_name": "database",
+                            "symbol_role": "fixture", "fixture_autouse": False,
+                            "path": "tests/conftest.py", "source_url": "https://github.com/acme/project/blob/failed/tests/conftest.py",
+                            "excerpt": "2: def database_fixture():\\n3: return object()",
+                        }]},
+                    }],
+                    "implementation_context_status": "retrieved", "implementation_contexts": [{
+                        "path": "src/module.py", "status": "parsed", "context_role": "production_implementation",
+                        "source_url": "https://github.com/acme/project/blob/failed/src/module.py",
+                        "symbols": [{"name": "build_record", "kind": "FunctionDef", "line": 4,
+                                     "end_line": 7, "excerpt": "4: def build_record(packet):\n5: return classify(packet)"}],
                     }],
                     "failed_jobs": [], "log_excerpts": [], "evidence_errors": [],
                 }},
@@ -692,7 +856,14 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertIn("`src/module.py` → `tests/test_module.py`", markdown)
         self.assertIn("Source context: retrieved", markdown)
         self.assertIn("#L12", markdown)
-        self.assertIn("12: raise RuntimeError()", markdown)
+        self.assertIn("12: build_record(packet)", markdown)
+        self.assertIn("Complete local scope evidence: parsed", markdown)
+        self.assertIn("Cross-file pytest fixture evidence: retrieved", markdown)
+        self.assertIn("tests/conftest.py", markdown)
+        self.assertIn("Pytest fixture: database", markdown)
+        self.assertIn("3: return object()", markdown)
+        self.assertIn("Production implementation context: retrieved", markdown)
+        self.assertIn("Implementation scope: `build_record`", markdown)
 
     def test_report_writes_json_and_markdown(self):
         report = {

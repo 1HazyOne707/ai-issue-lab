@@ -26,7 +26,7 @@ The Repository Watcher runs every five minutes and can also be started manually 
 - Pull-request reviews and inline review comments
 - Failed GitHub Actions workflow runs (the newest 100 runs per repository; the report warns when the API has more)
 
-Each scan writes `watch-report.json` and `watch-report.md`, listing the exact repositories scanned and including source URLs and any repository/API collection errors. The report is attached to the workflow run and added to its summary.
+Each scan writes `watch-report.json` and `watch-report.md`, listing the exact repositories scanned and including source URLs and any repository/API collection errors. For CI failures, the watcher retrieves failed job logs, source locations, complete bounded Python test/fixture scopes, changed production implementation scopes reachable from the failing tests, and a commit comparison. When a branch has no prior successful workflow run, it attempts to use the associated pull request base as the comparison point and records that basis explicitly. These contexts are syntax-only evidence; the watcher does not execute repository code or claim a root cause. The report is attached to the workflow run and added to its summary.
 
 The watcher stores per-repository checkpoints and event-deduplication keys on the dedicated `watcher-state` branch. The first scan uses a 24-hour lookback; later scans overlap the previous checkpoint by five minutes to avoid missing events at scan boundaries. Incomplete repository scans do not advance that repository's checkpoint.
 
