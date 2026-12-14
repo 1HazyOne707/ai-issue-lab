@@ -13,8 +13,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+from urllib.parse import quote, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from scripts.code_intelligence import analyze_python_source
 
@@ -83,8 +83,23 @@ def request_json(path: str, token: str, params: dict[str, Any] | None = None) ->
         raise GitHubAPIError(f"GitHub API returned invalid JSON ({path})") from exc
 
 
+class _StripAuthorizationOnCrossHostRedirect(HTTPRedirectHandler):
+    """Do not forward GitHub API credentials to a different redirect origin."""
+
+    @staticmethod
+    def _origin(url: str) -> tuple[str, str, int | None]:
+        parsed = urlsplit(url)
+        return parsed.scheme.casefold(), (parsed.hostname or "").casefold(), parsed.port
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None and self._origin(req.full_url) != self._origin(newurl):
+            redirected.remove_header("Authorization")
+        return redirected
+
+
 def request_bytes(path: str, token: str) -> bytes:
-    """Download a GitHub API binary response, following its signed-log redirect."""
+    """Download a GitHub API response without leaking credentials across redirects."""
     request = Request(
         f"{API_ROOT}{path}",
         headers={
@@ -95,7 +110,8 @@ def request_bytes(path: str, token: str) -> bytes:
         },
     )
     try:
-        with urlopen(request, timeout=45) as response:
+        opener = build_opener(_StripAuthorizationOnCrossHostRedirect())
+        with opener.open(request, timeout=45) as response:
             declared_length = response.headers.get("Content-Length")
             if declared_length:
                 try:
@@ -156,8 +172,45 @@ def redact_sensitive_text(value: str) -> str:
 
 
 def extract_failed_log_excerpts(archive: bytes, failed_jobs: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Extract bounded, redacted excerpts from GitHub's plain-text job logs.
+
+    ZIP handling remains supported for previously archived watcher evidence, while
+    the Actions job-log endpoint currently returns one plain-text log per job.
+    """
     if len(archive) > MAX_LOG_ARCHIVE_BYTES:
-        raise GitHubAPIError("workflow log archive exceeds the extraction size limit")
+        raise GitHubAPIError("workflow log response exceeds the download size limit")
+    if not zipfile.is_zipfile(io.BytesIO(archive)):
+        excerpts: list[dict[str, str]] = []
+        extracted_bytes = 0
+        for job in failed_jobs:
+            job_name = str(job.get("name") or "")
+            failed_steps = [
+                str(step.get("name") or "") for step in job.get("steps", [])
+                if isinstance(step, dict) and step.get("conclusion") in FAILURE_CONCLUSIONS
+            ]
+            remaining = MAX_LOG_TOTAL_EXTRACTED_BYTES - extracted_bytes
+            read_limit = min(MAX_LOG_ENTRY_BYTES, remaining)
+            if read_limit <= 0 or len(archive) > read_limit:
+                excerpts.append({
+                    "job": redact_sensitive_text(job_name),
+                    "step": redact_sensitive_text("; ".join(failed_steps) or "Job log"),
+                    "file": "job.log", "excerpt": "", "status": "truncated",
+                    "redaction_status": "best_effort",
+                })
+                continue
+            extracted_bytes += len(archive)
+            lines = archive.decode("utf-8-sig", errors="replace").splitlines()
+            excerpt = "\n".join(lines[-80:])[-MAX_LOG_EXCERPT_CHARS:]
+            excerpts.append({
+                "job": redact_sensitive_text(job_name),
+                "step": redact_sensitive_text("; ".join(failed_steps) or "Job log"),
+                "file": "job.log",
+                "excerpt": redact_sensitive_text(excerpt),
+                "status": "available",
+                "redaction_status": "best_effort",
+            })
+        return excerpts
+
     excerpts: list[dict[str, str]] = []
     try:
         with zipfile.ZipFile(io.BytesIO(archive)) as bundle:

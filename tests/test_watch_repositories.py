@@ -133,6 +133,38 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertEqual(excerpts[0]["step"], "Fetch Analyze Issue")
         self.assertIn("error: missing token", excerpts[0]["excerpt"])
 
+    def test_extract_failed_log_excerpts_reads_plain_text_job_log(self):
+        secret_token = "ghp_" + "B" * 36
+        log = (
+            "\ufeff2026-12-13T00:00:00Z ##[group]Run repository behavior tests\n"
+            "Traceback (most recent call last):\n"
+            "AssertionError: test failed\n"
+            f"GITHUB_TOKEN={secret_token}\n"
+            "##[error]Process completed with exit code 1.\n"
+        ).encode("utf-8")
+        jobs = [{"name": "tests", "steps": [
+            {"name": "Run repository behavior tests", "conclusion": "failure"},
+        ]}]
+
+        excerpts = watch_repositories.extract_failed_log_excerpts(log, jobs)
+
+        self.assertEqual(len(excerpts), 1)
+        self.assertEqual(excerpts[0]["file"], "job.log")
+        self.assertEqual(excerpts[0]["step"], "Run repository behavior tests")
+        self.assertEqual(excerpts[0]["status"], "available")
+        self.assertIn("AssertionError: test failed", excerpts[0]["excerpt"])
+        self.assertNotIn(secret_token, excerpts[0]["excerpt"])
+        self.assertIn("[REDACTED]", excerpts[0]["excerpt"])
+
+    def test_extract_failed_log_excerpts_marks_oversized_plain_text_truncated(self):
+        jobs = [{"name": "tests", "steps": [
+            {"name": "Run tests", "conclusion": "failure"},
+        ]}]
+        with patch.object(watch_repositories, "MAX_LOG_ENTRY_BYTES", 5):
+            excerpts = watch_repositories.extract_failed_log_excerpts(b"123456", jobs)
+        self.assertEqual(excerpts[0]["status"], "truncated")
+        self.assertEqual(excerpts[0]["excerpt"], "")
+
     def test_extract_failed_log_excerpts_redacts_common_credentials(self):
         secret_token = "ghp_" + "A" * 36
         archive_buffer = io.BytesIO()
@@ -166,6 +198,23 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertEqual(excerpts[0]["excerpt"], "")
         self.assertEqual(excerpts[0]["redaction_status"], "best_effort")
 
+    def test_log_redirect_strips_authorization_only_when_origin_changes(self):
+        handler = watch_repositories._StripAuthorizationOnCrossHostRedirect()
+        request = watch_repositories.Request(
+            "https://api.github.com/repos/acme/project/actions/jobs/1/logs",
+            headers={"Authorization": "Bearer diagnostic-token"},
+        )
+
+        cross_host = handler.redirect_request(
+            request, None, 302, "Found", {}, "https://logs.example.test/job.log?signature=redacted",
+        )
+        same_origin = handler.redirect_request(
+            request, None, 302, "Found", {}, "https://api.github.com/next",
+        )
+
+        self.assertIsNone(cross_host.get_header("Authorization"))
+        self.assertEqual(same_origin.get_header("Authorization"), "Bearer diagnostic-token")
+
     def test_request_bytes_rejects_declared_oversized_archive_before_reading(self):
         class FakeResponse:
             headers = {"Content-Length": "9"}
@@ -177,8 +226,11 @@ class RepositoryWatcherTests(unittest.TestCase):
                 return b"x"
 
         response = FakeResponse()
+        class FakeOpener:
+            def open(self, *_args, **_kwargs): return response
+
         with patch.object(watch_repositories, "MAX_LOG_ARCHIVE_BYTES", 8), patch.object(
-            watch_repositories, "urlopen", return_value=response
+            watch_repositories, "build_opener", return_value=FakeOpener()
         ), self.assertRaisesRegex(watch_repositories.GitHubAPIError, "download size limit"):
             watch_repositories.request_bytes("/repos/acme/project/actions/jobs/1/logs", "token")
         self.assertEqual(response.read_calls, 0)
@@ -198,8 +250,11 @@ class RepositoryWatcherTests(unittest.TestCase):
                 return chunk
 
         response = FakeResponse()
+        class FakeOpener:
+            def open(self, *_args, **_kwargs): return response
+
         with patch.object(watch_repositories, "MAX_LOG_ARCHIVE_BYTES", 8), patch.object(
-            watch_repositories, "urlopen", return_value=response
+            watch_repositories, "build_opener", return_value=FakeOpener()
         ), self.assertRaisesRegex(watch_repositories.GitHubAPIError, "download size limit"):
             watch_repositories.request_bytes("/repos/acme/project/actions/jobs/1/logs", "token")
         self.assertLessEqual(response.offset, 9)
