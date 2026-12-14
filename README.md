@@ -96,6 +96,7 @@ For a failed Actions run, the watcher now attempts to:
 4. Retrieve bounded source context at the exact failed commit, rejecting paths that cannot be normalized inside the repository.
 5. Parse referenced Python source with the standard-library AST to report enclosing classes/functions, imports, and calls in the innermost scope. Parsing is syntax-only; target code is never imported or executed.
 6. Search the failed commit's repository tree for Python test files matching changed module filenames, and list those candidates without executing them.
+7. Preserve commit metadata for the successful-to-failed revision window. Rank changed-file candidates only when an exact repository-relative path also appears in a failed-log source location; leave other changed files unranked and state that path overlap is not causal proof.
 
 This is evidence collection and deterministic Python source inspection, not an autonomous repair agent. Further capabilities must be built as independently validated deterministic skills using inspectable source, tests, runtime evidence, explicit rules, and structured knowledge. No LLM, chatbot, model provider, or model-backed reasoning service is part of the architecture. The watcher records unavailable or partial evidence instead of treating it as a diagnosis.
 
