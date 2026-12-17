@@ -317,8 +317,8 @@ class PersonalIntelligenceWatcherTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "outside the AI Issue Lab repository"):
                 watch_repositories._prepare_private_local_paths(inside_repo)
-    def test_hosted_watcher_prefers_optional_cross_repository_read_token(self):
-        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/repository-watcher.yml").read_text()
-        self.assertIn("secrets.WATCHER_GITHUB_TOKEN || secrets.GITHUB_TOKEN", workflow)
-        self.assertIn("python -m scripts.watch_repositories", workflow)
-        self.assertIn("cron: '*/5 * * * *'", workflow)
+        def test_hosted_watcher_prefers_optional_cross_repository_read_token(self):
+            workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/repository-watcher.yml").read_text()
+            self.assertIn("secrets.WATCHER_GITHUB_TOKEN || secrets.GITHUB_TOKEN", workflow)
+            self.assertIn("python -m scripts.watch_repositories", workflow)
+            self.assertIn("cron: '*/5 * * * *'", workflow)
