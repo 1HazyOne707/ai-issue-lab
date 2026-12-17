@@ -13,8 +13,14 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+if __package__:
+    from .relate_issues import analyze_relationships
+else:
+    from relate_issues import analyze_relationships
+
 API_ROOT = "https://api.github.com"
 PAGE_SIZE = 100
+MAX_REPOSITORY_ISSUE_PAGES = 5
 
 
 class GitHubAPIError(RuntimeError):
@@ -90,7 +96,48 @@ def fetch_comments(owner: str, repo: str, issue_number: int, token: str) -> list
     return comments
 
 
+def fetch_repository_issues(
+    owner: str, repo: str, token: str,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Fetch a bounded, most-recently-updated issue sample and report its coverage."""
+    issues: list[dict[str, Any]] = []
+    pages_fetched = 0
+    complete = True
+    for page in range(1, MAX_REPOSITORY_ISSUE_PAGES + 1):
+        url = (
+            f"{API_ROOT}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+            f"/issues?state=all&sort=updated&direction=desc"
+            f"&per_page={PAGE_SIZE}&page={page}"
+        )
+        page_items = request_json(url, token)
+        if not isinstance(page_items, list) or any(not isinstance(item, dict) for item in page_items):
+            raise GitHubAPIError(f"Repository issues page {page} was not a JSON array of objects")
+        pages_fetched += 1
+        issues.extend(page_items)
+        if len(page_items) < PAGE_SIZE:
+            break
+        if page == MAX_REPOSITORY_ISSUE_PAGES:
+            complete = False
+
+    return issues, {
+        "basis": "repository issues ordered by most recently updated",
+        "complete": complete,
+        "pages_fetched": pages_fetched,
+        "page_limit": MAX_REPOSITORY_ISSUE_PAGES,
+        "records_fetched": len(issues),
+    }
+
+
+def normalize_markdown_body(body: str) -> str:
+    """Decode escaped line separators only when the entire body is single-line text."""
+    if "\\n" in body or "\\r" in body:
+        if "\n" in body or "\r" in body:
+            return body
+        return body.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\r", "\r")
+    return body
+
 def parse_body_sections(body: str) -> list[dict[str, Any]]:
+    body = normalize_markdown_body(body)
     sections: list[dict[str, Any]] = []
     heading = "Body"
     lines: list[str] = []
@@ -118,14 +165,37 @@ def parse_body_sections(body: str) -> list[dict[str, Any]]:
 
 
 def first_summary(body: str, sections: list[dict[str, Any]]) -> str:
+    """Choose substantive issue prose, not heading or relationship metadata."""
+    body = normalize_markdown_body(body)
+    metadata_heading = re.compile(r"^(?:parent|related|depends on|dependency|duplicate of|blocked by|blocks)\b", re.I)
+    metadata_line = re.compile(r"^(?:parent issue|related issues?|depends on|dependency|duplicate of|blocked by|blocks)\s*[:#]", re.I)
+
+    def substantive(content: str) -> str:
+        paragraphs = []
+        for raw in re.split(r"\n\s*\n", content.strip()):
+            candidate = re.sub(r"^\s{0,3}#{1,6}\s+", "", raw.strip())
+            candidate = re.sub(r"^>\s*", "", candidate)
+            if not candidate or metadata_line.match(candidate):
+                continue
+            if metadata_heading.match(candidate) and ("#" in candidate or "http" in candidate.lower()):
+                continue
+            if re.fullmatch(r"(?:[-*+]\s*)?(?:#\d+|https?://\S+|\[[^]]+\]\(https?://[^)]+\))", candidate):
+                continue
+            paragraphs.append(candidate)
+        return "\n\n".join(paragraphs).strip()
+
     for section in sections:
-        if section["heading"].strip().lower() == "summary" and section["content"]:
-            return section["content"]
-    for paragraph in re.split(r"\n\s*\n", body.strip()):
-        candidate = paragraph.strip()
-        if candidate and not candidate.startswith("#"):
-            return candidate
-    return "No issue body provided."
+        if section["heading"].strip().lower() == "summary":
+            summary = substantive(section["content"])
+            if summary:
+                return summary
+    for section in sections:
+        if metadata_heading.match(section["heading"].strip()):
+            continue
+        summary = substantive(section["content"])
+        if summary:
+            return summary
+    return substantive(body) or "No issue body provided."
 
 
 def build_report(
@@ -134,6 +204,8 @@ def build_report(
     issue_number: int,
     issue: dict[str, Any],
     comments: list[dict[str, Any]],
+    repository_issues: list[dict[str, Any]] | None = None,
+    repository_issue_scope: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     issue_url = issue.get("html_url", f"https://github.com/{owner}/{repo}/issues/{issue_number}")
     body = issue.get("body") or ""
@@ -182,6 +254,22 @@ def build_report(
             {"kind": "comment", "id": record["id"], "url": record["url"], "text": record["body"]}
         )
 
+    comparison_issues = list(repository_issues or [])
+    if not any(item.get("number") == issue_number for item in comparison_issues):
+        comparison_issues.append({
+            "number": issue_number, "title": issue.get("title"), "body": body,
+            "labels": issue.get("labels") or [], "state": issue.get("state"),
+            "html_url": issue_url,
+        })
+    relationship_analysis = analyze_relationships(comparison_issues, issue_number)
+    relationship_analysis["comparison_scope"] = repository_issue_scope or {
+        "basis": "provided issue set; collection coverage unknown",
+        "complete": None,
+        "pages_fetched": None,
+        "page_limit": None,
+        "records_fetched": len(repository_issues or []),
+    }
+
     return {
         "schema_version": "1.0",
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -211,6 +299,7 @@ def build_report(
             "body_sections": sections,
             "proposed_work_items": proposed_work,
             "acceptance_criteria": acceptance_criteria,
+            "relationships": relationship_analysis,
             "activity": {
                 "comment_count": len(comment_records),
                 "distinct_commenters": commenters,
@@ -250,6 +339,39 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.extend(f"- {item}" for item in analysis["acceptance_criteria"])
     if not analysis["acceptance_criteria"]:
         lines.append("No section titled Acceptance criteria was present.")
+
+    relationships = analysis.get("relationships", {})
+    lines.extend(["", "## Related issue candidates", ""])
+    candidates = relationships.get("related_issue_candidates", [])
+    if candidates:
+        for candidate in candidates:
+            lines.append(
+                f"- [#{candidate['number']} — {candidate['title']}]({candidate.get('url') or source_url}) "
+                f"(lexical similarity {candidate['similarity']}; shared terms: {', '.join(candidate['shared_terms'])})"
+            )
+    else:
+        lines.append("No related issue candidates met the lexical-overlap threshold.")
+    lines.extend(["", "## Recurring repository terms", ""])
+    recurring = relationships.get("recurring_terms", [])
+    if recurring:
+        lines.extend(f"- `{item['term']}` — present in {item['issue_count']} issues" for item in recurring)
+    else:
+        lines.append("No recurring terms were identified across the compared issues.")
+    scope = relationships.get("comparison_scope", {})
+    if scope.get("complete") is True:
+        lines.append(
+            f"Comparison coverage: complete — {scope.get('records_fetched', 0)} repository records "
+            f"across {scope.get('pages_fetched', 0)} page(s)."
+        )
+    elif scope.get("complete") is False:
+        lines.append(
+            f"Comparison coverage: partial — reached the {scope.get('page_limit')} page limit "
+            f"after fetching {scope.get('records_fetched', 0)} records. Older or less recently "
+            "updated issues may not be represented."
+        )
+    else:
+        lines.append("Comparison coverage: unknown for the supplied issue set.")
+    lines.append("Candidates are based on weighted title, label, and body overlap; they are not claims of shared root cause.")
 
     lines.extend(["", "## Issue body sections", ""])
     for section in analysis["body_sections"]:
@@ -307,7 +429,13 @@ def main() -> int:
             raise ValueError("GITHUB_TOKEN is required")
         issue = fetch_issue(args.owner, args.repo, args.issue, token)
         comments = fetch_comments(args.owner, args.repo, args.issue, token)
-        report = build_report(args.owner, args.repo, args.issue, issue, comments)
+        repository_issues, repository_issue_scope = fetch_repository_issues(
+            args.owner, args.repo, token
+        )
+        report = build_report(
+            args.owner, args.repo, args.issue, issue, comments,
+            repository_issues, repository_issue_scope,
+        )
         json_path, markdown_path = write_report(report, args.output_dir)
     except (GitHubAPIError, OSError, ValueError) as exc:
         print(f"Issue analysis failed: {exc}", file=sys.stderr)

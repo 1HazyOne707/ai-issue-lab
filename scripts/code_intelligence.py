@@ -418,6 +418,60 @@ def extract_python_fixture_contexts(
     }
 
 
+def changed_python_symbols(source: str, patch: str) -> dict[str, Any]:
+    """Map added/modified unified-diff lines to Python identifiers in that revision.
+
+    This is static syntax analysis only: it does not import or execute source.
+    Deleted-only changes are reported separately because they have no new-side line.
+    """
+    import re
+
+    changed_lines: set[int] = set()
+    deleted_line_count = 0
+    new_line = 0
+    for raw in patch.splitlines():
+        header = re.match(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", raw)
+        if header:
+            new_line = int(header.group(2)) - 1
+            continue
+        if raw.startswith(("+++", "---", "\\")):
+            continue
+        if raw.startswith("+"):
+            new_line += 1
+            changed_lines.add(new_line)
+        elif raw.startswith("-"):
+            deleted_line_count += 1
+        else:
+            new_line += 1
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as exc:
+        return {"status": "source_parse_error", "changed_lines": sorted(changed_lines),
+                "changed_symbols": [], "deleted_line_count": deleted_line_count,
+                "error": exc.msg}
+
+    symbols: set[str] = set()
+    for node in ast.walk(tree):
+        start = getattr(node, "lineno", None)
+        end = getattr(node, "end_lineno", start)
+        if not isinstance(start, int) or not isinstance(end, int):
+            continue
+        if start not in changed_lines:
+            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            symbols.add(node.name)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                for child in ast.walk(target):
+                    if isinstance(child, ast.Name):
+                        symbols.add(child.id)
+        elif isinstance(node, ast.Name):
+            symbols.add(node.id)
+    return {"status": "parsed", "changed_lines": sorted(changed_lines),
+            "changed_symbols": sorted(symbols), "deleted_line_count": deleted_line_count}
+
+
 def trace_test_to_source(
     test_source: str, test_name: str, implementation_source: str, module_name: str,
     failure_line: int | None = None,

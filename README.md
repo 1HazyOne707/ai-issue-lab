@@ -14,6 +14,7 @@ The Issue Analyzer workflow accepts an owner, repository, and issue number. It t
 4. Summarizes discussion activity (comment count, commenters, and timestamps).
 5. Writes `report.json` and `report.md`, retaining the source URLs and original issue/comment text.
 6. Uploads both files as a downloadable GitHub Actions artifact.
+7. Compares a bounded sample of recent repository issues, identifies shared-term relationship candidates with source links, excludes pull requests from issue candidates, and marks partial comparison coverage explicitly.
 
 The baseline analyzer is deterministic and does not require an external LLM or API. Its report distinguishes extracted source material from derived counts and metadata; it does not invent technical conclusions or modify the issue.
 
@@ -24,13 +25,26 @@ The Repository Watcher runs every five minutes and can also be started manually 
 - Issue and pull-request updates
 - Issue comments
 - Pull-request reviews and inline review comments
-- Failed GitHub Actions workflow runs (the newest 100 runs per repository; the report warns when the API has more)
+- Failed GitHub Actions workflow runs (paginated until the scan window is covered; a safety-limit warning is recorded if coverage remains incomplete)
 
 Each scan writes `watch-report.json` and `watch-report.md`, listing the exact repositories scanned and including source URLs and any repository/API collection errors. For CI failures, the watcher retrieves failed job logs, source locations, complete bounded Python test/fixture scopes, changed production implementation scopes reachable from the failing tests, and a commit comparison. When a branch has no prior successful workflow run, it attempts to use the associated pull request base as the comparison point and records that basis explicitly. These contexts are syntax-only evidence; the watcher does not execute repository code or claim a root cause. The report is attached to the workflow run and added to its summary.
 
 The watcher stores per-repository checkpoints and event-deduplication keys on the dedicated `watcher-state` branch. The first scan uses a 24-hour lookback; later scans overlap the previous checkpoint by five minutes to avoid missing events at scan boundaries. Incomplete repository scans do not advance that repository's checkpoint.
 
 This repository is public, so the hosted watcher deliberately excludes private repositories: reports can contain issue titles, comments, and review text, and must not publish private project content as public workflow artifacts. Private-repository activity is not included in public workflow artifacts.
+
+For an explicitly selected private repository, the watcher has a separate `--private-local` mode for local operator use only. It refuses to run in GitHub Actions, requires an explicit `--repositories owner/repo` allowlist, and requires absolute state/report paths outside this repository. The report directory must be inside the state directory; directories are restricted to mode `0700` and generated files to `0600`. Example:
+
+```bash
+GITHUB_TOKEN="$GITHUB_TOKEN" python3 -m scripts.watch_repositories \
+  --owner OWNER \
+  --repositories OWNER/private-repo \
+  --private-local \
+  --state-file "$HOME/private-ai-issue-lab/watcher-state.json" \
+  --output-dir "$HOME/private-ai-issue-lab/reports"
+```
+
+Do not upload or publish the resulting local reports.
 
 ### Local checkout audit
 
@@ -95,13 +109,21 @@ For a failed Actions run, the watcher now attempts to:
 3. Extract common Python and JavaScript/TypeScript file-and-line references from failed-step logs.
 4. Retrieve bounded source context at the exact failed commit, rejecting paths that cannot be normalized inside the repository.
 5. Parse referenced Python source with the standard-library AST to report enclosing classes/functions, imports, and calls in the innermost scope. Parsing is syntax-only; target code is never imported or executed.
-6. Search the failed commit's repository tree for Python test files matching changed module filenames, and list those candidates without executing them.
+6. Resolve exact pytest node IDs and Python `unittest` failure/error records from the failed job logs against the failed commit tree, verify the named tests in their source, and retain convention-matched test candidates as separate evidence.
+7. Statically trace verified failing tests into changed production modules, compare changed AST symbols and relevant source lines, and rank regression-window commits by direct source/test overlap versus indirect timing overlap. This is correlation evidence only; the report does not claim that a candidate caused the failure.
+8. Build structured findings with evidence IDs, source URLs, commit identity, collection time, content hashes, claim types, confidence rationale, and explicit assessment state. Missing or conflicting evidence remains unresolved rather than being promoted to a verified conclusion.
 
 ### Test-to-source failure tracing
 
 For failed pytest node IDs present in collected logs, the watcher retrieves the test and traceback-referenced implementation source at the exact failed commit. It statically compares ordinary pytest assertions and `monkeypatch.setattr` targets with reachable same-module calls, and records the traceback failure site's attribute access and visible entrypoint argument bindings. This can expose a test double that does not intercept the called helper and the object passed to the failing function. The trace is static evidence only: it does not execute repository code or establish runtime causation. Missing test/source context and unsupported paths remain explicit.
 
 This is evidence collection and deterministic Python source inspection, not an autonomous repair agent. Further capabilities must be built as independently validated deterministic skills using inspectable source, tests, runtime evidence, explicit rules, and structured knowledge. No LLM, chatbot, model provider, or model-backed reasoning service is part of the architecture. The watcher records unavailable or partial evidence instead of treating it as a diagnosis.
+
+### Structured findings and evidence confidence
+
+Each CI incident can include a machine-readable `findings` object with provenance-bearing evidence records and separately typed claims. Evidence records carry stable identifiers, source kind and URL, repository, commit (when available), collection time, and a content hash. Claims identify their type, supporting evidence IDs, confidence level and rationale, and assessment result. A direct observation is marked verified only when its referenced evidence is present and available. Missing, unavailable, stale, or explicitly contradictory evidence remains unresolved. Interpretations and recommendations are supported claim types, but the watcher does not automatically generate them. Confidence is qualitative and evidence-based, not a calibrated probability.
+
+Regression attribution is a separate ranked correlation report. It distinguishes direct source/test path overlaps from indirect commits in the regression window. Indirect candidates receive no overlap score; test-only overlap is not proof of a production-code regression. The system explicitly does not establish causation.
 
 ## Run an issue analysis
 
@@ -130,6 +152,16 @@ Run the local test suite with:
 
 ```bash
 python -m unittest discover -s tests -v
+```
+
+### End-to-end engineering scenarios
+
+`tests/test_engineering_scenarios.py` creates disposable local Git repositories with a known-good commit and a known failing commit. It drives repository discovery, CI incident collection, commit comparison, failed-commit source retrieval, static source analysis, regression attribution, and test-candidate verification against deterministic GitHub API responses. Scenarios cover complete evidence, unavailable evidence with retry/checkpoint withholding, and repository permission denial. The harness uses temporary directories and local Git operations only; GitHub API calls are stubbed, and it does not contact GitHub or modify issues, pull requests, or published artifacts.
+
+Run it independently with:
+
+```bash
+python -m unittest tests.test_engineering_scenarios -v
 ```
 
 Pull requests and pushes that change the analyzer, watcher, tests, workflow, or README run the Issue Analyzer test job.

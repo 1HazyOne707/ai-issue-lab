@@ -1,0 +1,203 @@
+"""Structured provenance and conservative claim assessment for engineering findings."""
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import datetime, timezone
+from typing import Any
+
+
+CLAIM_TYPES = {"observation", "interpretation", "hypothesis", "recommendation"}
+CONFIDENCE_LEVELS = {"high", "moderate", "low", "unassessed"}
+
+
+def _timestamp(value: str | None) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _identifier(prefix: str, payload: dict[str, Any]) -> str:
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return f"{prefix}_{hashlib.sha256(encoded.encode('utf-8')).hexdigest()[:20]}"
+
+
+def make_evidence(
+    *,
+    source_kind: str,
+    source_url: str,
+    repository: str,
+    collected_at: str,
+    content: Any,
+    commit_sha: str | None = None,
+    observed_at: str | None = None,
+    expires_at: str | None = None,
+    conflict_key: str | None = None,
+    value: Any = None,
+    availability: str = "available",
+    limitations: list[str] | None = None,
+) -> dict[str, Any]:
+    """Create a provenance-bearing evidence record; content is hashed, not duplicated."""
+    if not source_kind or not source_url or not repository or not _timestamp(collected_at):
+        raise ValueError("evidence requires source kind, source URL, repository, and valid collection time")
+    content_hash = hashlib.sha256(
+        json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str).encode("utf-8")
+    ).hexdigest()
+    identity = {
+        "source_kind": source_kind, "source_url": source_url, "repository": repository,
+        "commit_sha": commit_sha, "collected_at": collected_at, "content_hash": content_hash,
+    }
+    return {
+        "evidence_id": _identifier("ev", identity),
+        **identity,
+        "observed_at": observed_at,
+        "expires_at": expires_at,
+        "availability": availability,
+        "conflict_key": conflict_key,
+        "value": value,
+        "limitations": list(limitations or []),
+    }
+
+
+def make_claim(
+    *,
+    claim_type: str,
+    statement: str,
+    evidence_ids: list[str],
+    confidence_level: str = "unassessed",
+    confidence_basis: str = "",
+    definitive: bool = False,
+    created_at: str,
+) -> dict[str, Any]:
+    if claim_type not in CLAIM_TYPES:
+        raise ValueError(f"unsupported claim type: {claim_type}")
+    if confidence_level not in CONFIDENCE_LEVELS:
+        raise ValueError(f"unsupported confidence level: {confidence_level}")
+    if not statement.strip() or not _timestamp(created_at):
+        raise ValueError("claim requires a statement and valid creation time")
+    identity = {
+        "claim_type": claim_type, "statement": statement,
+        "evidence_ids": sorted(set(evidence_ids)), "created_at": created_at,
+    }
+    return {
+        "claim_id": _identifier("cl", identity),
+        **identity,
+        "confidence": {"level": confidence_level, "basis": confidence_basis},
+        "definitive": bool(definitive),
+    }
+
+
+def assess_claim(
+    claim: dict[str, Any],
+    evidence_records: list[dict[str, Any]],
+    *,
+    now: str,
+) -> dict[str, Any]:
+    """Assess traceability and explicit conflicts; never infer semantic contradiction."""
+    now_dt = _timestamp(now)
+    if now_dt is None:
+        raise ValueError("assessment requires a valid current time")
+    by_id = {item.get("evidence_id"): item for item in evidence_records}
+    ids = claim.get("evidence_ids") or []
+    missing = [item for item in ids if item not in by_id]
+    selected = [by_id[item] for item in ids if item in by_id]
+    unavailable = [item["evidence_id"] for item in selected if item.get("availability") != "available"]
+    stale = []
+    for item in selected:
+        expiry = _timestamp(item.get("expires_at"))
+        if expiry and expiry < now_dt:
+            stale.append(item["evidence_id"])
+
+    values_by_key: dict[str, set[str]] = {}
+    for item in selected:
+        key = item.get("conflict_key")
+        if key is not None and item.get("value") is not None:
+            values_by_key.setdefault(key, set()).add(json.dumps(item["value"], sort_keys=True, default=str))
+    conflicts = sorted(key for key, values in values_by_key.items() if len(values) > 1)
+
+    if not ids:
+        status = "unsupported"
+    elif missing:
+        status = "missing_evidence"
+    elif unavailable:
+        status = "unavailable_evidence"
+    elif stale:
+        status = "stale_evidence"
+    elif conflicts:
+        status = "conflicting_evidence"
+    else:
+        status = "supported"
+
+    accepted = not (claim.get("definitive") and status != "supported")
+    if claim.get("definitive") and not accepted:
+        disposition = "rejected_unsupported_definitive_claim"
+    elif status == "supported" and claim.get("claim_type") == "observation":
+        disposition = "verified_observation"
+    elif status == "supported":
+        disposition = "evidence_supported_not_verified"
+    else:
+        disposition = "unresolved"
+
+    return {
+        **claim,
+        "assessment": {
+            "status": status, "disposition": disposition, "accepted": accepted,
+            "missing_evidence_ids": missing, "unavailable_evidence_ids": unavailable,
+            "stale_evidence_ids": stale, "conflicting_keys": conflicts,
+            "assessed_at": now,
+        },
+    }
+
+
+def build_incident_findings(
+    repository: str, incident: dict[str, Any], *, collected_at: str,
+) -> dict[str, list[dict[str, Any]]]:
+    """Convert directly observed CI incident fields into source-linked observations only."""
+    evidence: list[dict[str, Any]] = []
+    claims: list[dict[str, Any]] = []
+
+    def add_observation(statement: str, source_kind: str, source_url: str, content: Any) -> None:
+        if not source_url:
+            return
+        record = make_evidence(
+            source_kind=source_kind, source_url=source_url, repository=repository,
+            commit_sha=incident.get("head_sha"), collected_at=collected_at, content=content,
+        )
+        evidence.append(record)
+        claims.append(make_claim(
+            claim_type="observation", statement=statement, evidence_ids=[record["evidence_id"]],
+            confidence_level="high", confidence_basis="Directly retrieved GitHub source record.",
+            definitive=True, created_at=collected_at,
+        ))
+
+    run_url = incident.get("run_url")
+    if run_url and incident.get("conclusion"):
+        add_observation(
+            f"Workflow run {incident.get('run_id')} concluded {incident['conclusion']}.",
+            "github_actions_run", run_url,
+            {"run_id": incident.get("run_id"), "conclusion": incident.get("conclusion"),
+             "head_sha": incident.get("head_sha"), "created_at": incident.get("created_at")},
+        )
+
+    for job in incident.get("failed_jobs", []):
+        if job.get("url") and job.get("conclusion"):
+            add_observation(
+                f"Job {job.get('name') or job.get('job_id')} concluded {job['conclusion']}.",
+                "github_actions_job", job["url"], job,
+            )
+
+    for context in incident.get("source_contexts", []):
+        if context.get("source_url"):
+            add_observation(
+                f"Source context for {context.get('path')} was retrieved at line {context.get('line')}.",
+                "repository_source", context["source_url"],
+                {"path": context.get("path"), "line": context.get("line"),
+                 "commit_sha": incident.get("head_sha"), "excerpt": context.get("excerpt")},
+            )
+
+    assessed_claims = [assess_claim(claim, evidence, now=collected_at) for claim in claims]
+    return {"evidence": evidence, "claims": assessed_claims}

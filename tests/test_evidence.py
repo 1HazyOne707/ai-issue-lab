@@ -1,0 +1,113 @@
+import unittest
+from datetime import datetime, timedelta, timezone
+
+from scripts.evidence import assess_claim, build_incident_findings, make_claim, make_evidence
+
+
+NOW = "2026-12-15T22:00:00Z"
+
+
+class EvidenceContractTests(unittest.TestCase):
+    def evidence(self, **overrides):
+        values = {
+            "source_kind": "github_actions_run",
+            "source_url": "https://github.com/acme/repo/actions/runs/1",
+            "repository": "acme/repo",
+            "collected_at": NOW,
+            "content": {"conclusion": "failure"},
+        }
+        values.update(overrides)
+        return make_evidence(**values)
+
+    def claim(self, evidence_ids, **overrides):
+        values = {
+            "claim_type": "observation",
+            "statement": "Workflow run 1 concluded failure.",
+            "evidence_ids": evidence_ids,
+            "confidence_level": "high",
+            "confidence_basis": "Direct source record.",
+            "definitive": True,
+            "created_at": NOW,
+        }
+        values.update(overrides)
+        return make_claim(**values)
+
+    def test_evidence_has_stable_provenance_and_collection_time(self):
+        first = self.evidence()
+        second = self.evidence()
+        self.assertEqual(first["evidence_id"], second["evidence_id"])
+        self.assertEqual(first["source_url"], "https://github.com/acme/repo/actions/runs/1")
+        self.assertEqual(first["repository"], "acme/repo")
+        self.assertEqual(first["collected_at"], NOW)
+        self.assertEqual(len(first["content_hash"]), 64)
+
+    def test_supported_observation_is_verified_and_definitive(self):
+        record = self.evidence()
+        assessed = assess_claim(self.claim([record["evidence_id"]]), [record], now=NOW)
+        self.assertEqual(assessed["assessment"]["status"], "supported")
+        self.assertEqual(assessed["assessment"]["disposition"], "verified_observation")
+        self.assertTrue(assessed["assessment"]["accepted"])
+
+    def test_unsupported_definitive_claim_is_rejected(self):
+        assessed = assess_claim(self.claim([]), [], now=NOW)
+        self.assertEqual(assessed["assessment"]["status"], "unsupported")
+        self.assertEqual(assessed["assessment"]["disposition"], "rejected_unsupported_definitive_claim")
+        self.assertFalse(assessed["assessment"]["accepted"])
+
+    def test_missing_evidence_reference_rejects_definitive_claim(self):
+        assessed = assess_claim(self.claim(["ev_does_not_exist"]), [], now=NOW)
+        self.assertEqual(assessed["assessment"]["status"], "missing_evidence")
+        self.assertFalse(assessed["assessment"]["accepted"])
+
+    def test_unavailable_and_stale_evidence_are_not_verified(self):
+        unavailable = self.evidence(availability="unavailable")
+        stale = self.evidence(
+            source_url="https://github.com/acme/repo/actions/runs/2",
+            expires_at="2026-12-15T21:59:59Z",
+        )
+        for record, expected in ((unavailable, "unavailable_evidence"), (stale, "stale_evidence")):
+            assessed = assess_claim(self.claim([record["evidence_id"]]), [record], now=NOW)
+            self.assertEqual(assessed["assessment"]["status"], expected)
+            self.assertFalse(assessed["assessment"]["accepted"])
+
+    def test_explicit_conflicting_values_are_not_verified(self):
+        left = self.evidence(conflict_key="workflow:1:conclusion", value="success")
+        right = self.evidence(
+            source_url="https://github.com/acme/repo/actions/runs/1?alternate=1",
+            conflict_key="workflow:1:conclusion", value="failure",
+        )
+        assessed = assess_claim(
+            self.claim([left["evidence_id"], right["evidence_id"]]), [left, right], now=NOW,
+        )
+        self.assertEqual(assessed["assessment"]["status"], "conflicting_evidence")
+        self.assertEqual(assessed["assessment"]["conflicting_keys"], ["workflow:1:conclusion"])
+        self.assertFalse(assessed["assessment"]["accepted"])
+
+    def test_interpretations_and_recommendations_are_not_labeled_verified(self):
+        record = self.evidence()
+        for kind in ("interpretation", "hypothesis", "recommendation"):
+            claim = self.claim(
+                [record["evidence_id"]], claim_type=kind, definitive=False,
+                confidence_level="moderate",
+            )
+            assessed = assess_claim(claim, [record], now=NOW)
+            self.assertEqual(assessed["assessment"]["status"], "supported")
+            self.assertEqual(assessed["assessment"]["disposition"], "evidence_supported_not_verified")
+
+    def test_incident_builder_emits_only_direct_source_observations(self):
+        result = build_incident_findings("acme/repo", {
+            "run_id": 1, "run_url": "https://github.com/acme/repo/actions/runs/1",
+            "conclusion": "failure", "head_sha": "abc123",
+            "failed_jobs": [{"name": "tests", "conclusion": "failure",
+                             "url": "https://github.com/acme/repo/actions/runs/1/jobs/2"}],
+            "source_contexts": [{"path": "src/app.py", "line": 8,
+                                 "source_url": "https://github.com/acme/repo/blob/abc123/src/app.py"}],
+        }, collected_at=NOW)
+        self.assertEqual(len(result["evidence"]), 3)
+        self.assertEqual(len(result["claims"]), 3)
+        self.assertTrue(all(item["claim_type"] == "observation" for item in result["claims"]))
+        self.assertTrue(all(item["definitive"] for item in result["claims"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

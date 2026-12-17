@@ -536,23 +536,28 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertEqual(repo_state["last_successful_scan"], previous)
 
 
-    def test_actions_permission_error_is_reported_as_warning(self):
+    def test_actions_permission_error_withholds_checkpoint_for_retry(self):
         now = watch_repositories.utc_now()
-        repo_state = {"last_successful_scan": (now - timedelta(hours=1)).isoformat(), "seen": {}}
+        previous = (now - timedelta(hours=1)).isoformat()
+        repo_state = {"last_successful_scan": previous, "seen": {}}
+
         def fake_collection(path, token, params=None):
             return []
+
         def fake_request(path, token, params=None):
             raise watch_repositories.GitHubAPIError("HTTP 403: Resource not accessible")
+
         with patch.object(watch_repositories, "collection", side_effect=fake_collection), patch.object(
             watch_repositories, "request_json", side_effect=fake_request
         ):
             _, errors, warnings, complete = watch_repositories.scan_repository(
                 "acme/project", "token", repo_state, 24
             )
-        self.assertTrue(complete)
-        self.assertEqual(errors, [])
-        self.assertEqual(len(warnings), 1)
-        self.assertIn("workflow runs are not accessible", warnings[0])
+
+        self.assertFalse(complete)
+        self.assertTrue(errors)
+        self.assertEqual(warnings, [])
+        self.assertEqual(repo_state["last_successful_scan"], previous)
 
     def test_incident_artifact_index_maps_run_to_report_artifact_and_expires_old_entries(self):
         now = watch_repositories.utc_now()

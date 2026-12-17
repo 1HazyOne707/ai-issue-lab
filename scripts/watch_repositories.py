@@ -17,10 +17,20 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
-from scripts.code_intelligence import (
-    analyze_python_source, extract_python_fixture_contexts, extract_python_symbol_contexts,
-    trace_test_to_source,
-)
+if __package__:
+    from .code_intelligence import (
+        analyze_python_source, changed_python_symbols, extract_python_fixture_contexts,
+        extract_python_symbol_contexts, trace_test_to_source,
+    )
+    from .evidence import build_incident_findings
+    from .attribution import rank_regression_candidates
+else:
+    from code_intelligence import (
+        analyze_python_source, changed_python_symbols, extract_python_fixture_contexts,
+        extract_python_symbol_contexts, trace_test_to_source,
+    )
+    from evidence import build_incident_findings
+    from attribution import rank_regression_candidates
 
 API_ROOT = "https://api.github.com"
 PAGE_SIZE = 100
@@ -491,8 +501,17 @@ _PYTEST_FAILURE_NODEID = re.compile(
 )
 
 
+_PYTEST_FAILURE_NODEID = re.compile(
+    r"^\s*(?:FAILED|ERROR)\s+(?P<nodeid>(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.py::[^\s]+)"
+)
+_UNITTEST_FAILURE = re.compile(
+    r"^\s*(?:ERROR|FAIL):\s+(?P<method>[A-Za-z_][A-Za-z0-9_]*)\s+"
+    r"\((?P<qualified>[A-Za-z_][A-Za-z0-9_.]*)\)\s*$"
+)
+
+
 def extract_failed_test_nodeids(log_excerpts: list[dict[str, Any]]) -> list[dict[str, str]]:
-    """Extract exact pytest node IDs from bounded failed-step log excerpts."""
+    """Extract exact pytest node IDs and unittest failure/error test identities."""
     found: dict[str, dict[str, str]] = {}
     for excerpt in log_excerpts:
         text = excerpt.get("excerpt")
@@ -502,15 +521,33 @@ def extract_failed_test_nodeids(log_excerpts: list[dict[str, Any]]) -> list[dict
             normalized = re.sub(r"\x1b\[[0-9;]*m", "", line)
             normalized = re.sub(r"^\d{4}-\d{2}-\d{2}T[0-9:.]+Z\s*", "", normalized)
             match = _PYTEST_FAILURE_NODEID.match(normalized)
-            if not match:
+            framework = "pytest"
+            if match:
+                nodeid = match.group("nodeid").rstrip(".,;:")
+                test_file, test_id = nodeid.split("::", 1)
+            else:
+                unittest_match = _UNITTEST_FAILURE.match(normalized)
+                if not unittest_match:
+                    continue
+                qualified = unittest_match.group("qualified").split(".")
+                if len(qualified) < 3:
+                    continue
+                module_name = qualified[-3]
+                class_name, method_name = qualified[-2:]
+                if not module_name.startswith("test_"):
+                    continue
+                test_file = f"{module_name}.py"
+                test_id = f"{class_name}::{method_name}"
+                nodeid = f"{test_file}::{test_id}"
+                framework = "unittest"
+            if not test_file or not test_id or test_file.startswith("/"):
                 continue
-            nodeid = match.group("nodeid").rstrip(".,;:")
-            test_file, test_id = nodeid.split("::", 1)
             parts = PurePosixPath(test_file).parts
-            if not test_id or test_file.startswith("/") or any(part in {"", ".", ".."} for part in parts):
+            if any(part in {"", ".", ".."} for part in parts):
                 continue
             found.setdefault(nodeid, {
                 "nodeid": nodeid, "test_file": test_file, "test_id": test_id,
+                "framework": framework,
                 "job": str(excerpt.get("job") or ""),
                 "step": str(excerpt.get("step") or ""),
             })
@@ -518,10 +555,13 @@ def extract_failed_test_nodeids(log_excerpts: list[dict[str, Any]]) -> list[dict
 
 
 def _pytest_nodeid_exists(source: str, test_id: str) -> bool:
-    """Verify a pytest function/class chain exists in source without importing it."""
+    """Return whether a pytest function/method/class chain exists in Python source."""
+    import ast
+
     parts = test_id.split("::")
     if not parts or any(not part for part in parts):
         return False
+    # Pytest appends parameter IDs to the final callable name.
     parts[-1] = re.sub(r"\[.*\]$", "", parts[-1])
     try:
         tree = ast.parse(source)
@@ -529,9 +569,7 @@ def _pytest_nodeid_exists(source: str, test_id: str) -> bool:
         raise ValueError(f"failed test source is not valid Python: {exc.msg}") from exc
     body = tree.body
     for index, name in enumerate(parts):
-        wanted = (ast.ClassDef,) if index < len(parts) - 1 else (
-            ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef
-        )
+        wanted = (ast.ClassDef,) if index < len(parts) - 1 else (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
         node = next((item for item in body if isinstance(item, wanted) and item.name == name), None)
         if node is None:
             return False
@@ -739,18 +777,20 @@ def fetch_implementation_contexts(
 
 def fetch_test_candidates(
     full_name: str, token: str, ref_sha: str, changed_files: list[dict[str, Any]],
+    log_excerpts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Locate convention-matched Python tests from the repository tree at a commit."""
+    """Resolve exact pytest node IDs and convention-based tests against the failed commit tree."""
     payload = request_json(
         f"/repos/{full_name}/git/trees/{quote(ref_sha, safe='')}", token,
         {"recursive": 1},
     )
     if not isinstance(payload, dict) or not isinstance(payload.get("tree"), list):
         raise GitHubAPIError("repository tree response is missing its tree array")
-    tree_paths = [
-        item.get("path") for item in payload["tree"]
+    tree_blobs = {
+        item["path"]: item for item in payload["tree"]
         if isinstance(item, dict) and item.get("type") == "blob" and isinstance(item.get("path"), str)
-    ]
+    }
+    tree_paths = list(tree_blobs)
     python_tests = [
         path for path in tree_paths
         if path.endswith(".py") and (
@@ -759,6 +799,49 @@ def fetch_test_candidates(
         )
     ]
     matches: list[dict[str, Any]] = []
+    exact_failures = []
+    source_cache: dict[str, str | None] = {}
+    for failure in extract_failed_test_nodeids(log_excerpts or []):
+        source: str | None = None
+        path = failure["test_file"]
+        if path not in tree_blobs and failure.get("framework") == "unittest":
+            basename_matches = [candidate for candidate in python_tests
+                                if PurePosixPath(candidate).name == PurePosixPath(path).name]
+            if len(basename_matches) == 1:
+                path = basename_matches[0]
+                failure["test_file"] = path
+                failure["nodeid"] = f"{path}::{failure['test_id']}"
+            elif len(basename_matches) > 1:
+                status = "unresolved_ambiguous_test_module_path"
+                exact_failures.append({**failure, "status": status, "_source_text": source if status == "verified_in_failed_commit_source" else None})
+                continue
+        if path not in tree_blobs:
+            status = "unresolved_tree_truncated" if payload.get("truncated") else "not_present_in_failed_commit_tree"
+        else:
+            if path not in source_cache:
+                try:
+                    source_payload = request_json(
+                        f"/repos/{full_name}/contents/{quote(path, safe='/')}", token,
+                        {"ref": ref_sha},
+                    )
+                    encoded = source_payload.get("content") if isinstance(source_payload, dict) else None
+                    if (not isinstance(source_payload, dict) or source_payload.get("encoding") != "base64"
+                            or not isinstance(encoded, str) or source_payload.get("size", 0) > 512 * 1024):
+                        source_cache[path] = None
+                    else:
+                        source_cache[path] = base64.b64decode(encoded, validate=False).decode("utf-8", errors="replace")
+                except (GitHubAPIError, ValueError, UnicodeError):
+                    source_cache[path] = None
+            source = source_cache[path]
+            if source is None:
+                status = "unresolved_source_unavailable"
+            else:
+                try:
+                    exists = _pytest_nodeid_exists(source, failure["test_id"])
+                    status = "verified_in_failed_commit_source" if exists else "test_not_found_in_failed_commit_source"
+                except ValueError:
+                    status = "unresolved_source_parse_error"
+        exact_failures.append({**failure, "status": status, "_source_text": source if status == "verified_in_failed_commit_source" else None})
     for changed in changed_files:
         source_path = changed.get("filename")
         if not isinstance(source_path, str) or not source_path.endswith(".py"):
@@ -790,6 +873,11 @@ def fetch_test_candidates(
         "python_test_file_count": len(python_tests),
         "matches": list(unique.values())[:100],
         "matches_truncated": len(unique) > 100,
+        "failed_tests": exact_failures,
+        "failed_tests_status": "verified" if any(
+            item["status"] == "verified_in_failed_commit_source" for item in exact_failures
+        ) else "unresolved" if any(item["status"].startswith("unresolved_") for item in exact_failures) else
+        "not_verified" if exact_failures else "not_found_in_logs",
         "execution": "not_executed",
     }
 
@@ -866,6 +954,35 @@ def fetch_commit_comparison(
         if page == 3:
             files_status = "partial_page_limit"
     assert comparison is not None
+    commit_candidates = []
+    raw_commits = [item for item in (comparison.get("commits") or []) if isinstance(item, dict)]
+    for item in raw_commits[:20]:
+        sha = item.get("sha")
+        if not isinstance(sha, str) or not sha:
+            continue
+        commit_record = {
+            "sha": sha, "url": item.get("html_url"),
+            "message": (item.get("commit") or {}).get("message"),
+            "author_date": ((item.get("commit") or {}).get("author") or {}).get("date"),
+            "files": [], "files_status": "unavailable",
+        }
+        try:
+            detail = request_json(f"/repos/{full_name}/commits/{quote(sha, safe='')}", token)
+            if isinstance(detail, dict) and isinstance(detail.get("files"), list):
+                commit_record["files"] = [
+                    {
+                        "filename": file.get("filename"), "status": file.get("status"),
+                        "patch": (redact_sensitive_text(file["patch"][:12000])
+                                  if isinstance(file.get("patch"), str) else None),
+                        "patch_status": "available" if isinstance(file.get("patch"), str) else "not_provided",
+                    }
+                    for file in detail["files"] if isinstance(file, dict) and isinstance(file.get("filename"), str)
+                ]
+                commit_record["files_status"] = "complete"
+        except GitHubAPIError as exc:
+            commit_record["files_error"] = str(exc)
+            commit_record["files_status"] = "failed"
+        commit_candidates.append(commit_record)
     return {
         "status": comparison.get("status"),
         "base_sha": base_sha,
@@ -876,6 +993,13 @@ def fetch_commit_comparison(
         "total_commits": comparison.get("total_commits"),
         "files_status": files_status,
         "files": files,
+        "commits": commit_candidates,
+        "commits_status": "complete" if len(raw_commits) <= 20 else "partial_page_limit",
+        "commit_file_details_status": (
+            "unavailable" if not commit_candidates else
+            "partial" if any(item.get("files_status") != "complete" for item in commit_candidates)
+            or len(raw_commits) > 20 else "complete"
+        ),
     }
 
 
@@ -976,10 +1100,11 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
             incident["commit_comparison_status"] = "unavailable_no_comparison_base"
 
         changed_files = (incident.get("commit_comparison") or {}).get("files", [])
-        if incident.get("head_sha") and changed_files:
+        if incident.get("head_sha") and (changed_files or incident.get("log_excerpts")):
             try:
                 incident["test_candidates"] = fetch_test_candidates(
                     full_name, token, str(incident["head_sha"]), changed_files,
+                    incident.get("log_excerpts", []),
                 )
                 incident["test_candidate_status"] = incident["test_candidates"]["status"]
             except GitHubAPIError as exc:
@@ -1020,21 +1145,175 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
         else:
             incident["implementation_context_status"] = "unavailable_no_changed_files_or_failed_sha"
 
-        if incident.get("head_sha") and incident.get("log_excerpts"):
-            try:
-                incident["test_source_traces"] = trace_failed_tests(
-                    full_name, token, str(incident["head_sha"]),
-                    incident["log_excerpts"], incident["source_contexts"],
+        comparison = incident.get("commit_comparison") or {}
+        commits = comparison.get("commits") or []
+        for commit in commits:
+            if commit.get("files_status") == "failed":
+                incident["evidence_errors"].append(
+                    f"changed files for commit {commit.get('sha')}: {commit.get('files_error', 'unavailable')}"
                 )
-            except GitHubAPIError as exc:
-                incident["test_source_traces"] = []
-                incident["evidence_errors"].append(f"test-to-source tracing: {exc}")
+        if commits:
+            failed_test_records = (incident.get("test_candidates") or {}).get("failed_tests", [])
+            discovered_test_paths = {
+                item.get("test_file") for item in failed_test_records
+                if isinstance(item.get("test_file"), str)
+            }
+            discovered_test_paths.update(
+                item.get("test_file") for item in (incident.get("test_candidates") or {}).get("matches", [])
+                if isinstance(item.get("test_file"), str)
+            )
+            failing_source_paths = {
+                item.get("path") for item in incident.get("source_contexts", [])
+                if isinstance(item.get("path"), str) and item.get("path") not in discovered_test_paths
+            }
+            failing_source_symbols: dict[str, set[str]] = {}
+            failing_source_symbol_lines: dict[str, dict[str, set[int]]] = {}
+            test_source_traces: list[dict[str, Any]] = []
+            changed_python_paths = sorted({
+                file.get("filename") for commit in commits for file in commit.get("files", [])
+                if isinstance(file.get("filename"), str) and file["filename"].endswith(".py")
+                and file.get("filename") not in discovered_test_paths
+                and not PurePosixPath(file.get("filename")).name.startswith("test_")
+                and not PurePosixPath(file.get("filename")).name.endswith("_test.py")
+            })[:20]
+            implementation_source_cache: dict[str, str | None] = {}
+            for failed_test in failed_test_records:
+                test_source = failed_test.get("_source_text")
+                if not isinstance(test_source, str):
+                    test_source_traces.append({"nodeid": failed_test.get("nodeid"), "status": "test_source_unavailable"})
+                    continue
+                for implementation_path in changed_python_paths:
+                    if implementation_path not in implementation_source_cache:
+                        try:
+                            source_payload = request_json(
+                                f"/repos/{full_name}/contents/{quote(implementation_path, safe='/')}", token,
+                                {"ref": incident.get("head_sha")},
+                            )
+                            encoded = source_payload.get("content") if isinstance(source_payload, dict) else None
+                            if (not isinstance(source_payload, dict) or source_payload.get("encoding") != "base64"
+                                    or not isinstance(encoded, str) or source_payload.get("size", 0) > 512 * 1024):
+                                implementation_source_cache[implementation_path] = None
+                            else:
+                                implementation_source_cache[implementation_path] = base64.b64decode(
+                                    encoded, validate=False,
+                                ).decode("utf-8", errors="replace")
+                        except (GitHubAPIError, ValueError, UnicodeError) as exc:
+                            implementation_source_cache[implementation_path] = None
+                            incident["evidence_errors"].append(
+                                f"test-to-source context {implementation_path}: {exc}"
+                            )
+                    implementation_source = implementation_source_cache[implementation_path]
+                    if not isinstance(implementation_source, str):
+                        continue
+                    matching_failure_lines = [
+                        item.get("line") for item in incident.get("source_contexts", [])
+                        if item.get("path") == implementation_path and isinstance(item.get("line"), int)
+                    ]
+                    trace = trace_test_to_source(
+                        test_source, failed_test.get("test_id", "").split("::")[-1].split("[")[0],
+                        implementation_source, PurePosixPath(implementation_path).stem,
+                        failure_line=matching_failure_lines[0] if matching_failure_lines else None,
+                    )
+                    test_source_traces.append({
+                        "nodeid": failed_test.get("nodeid"),
+                        "implementation_path": implementation_path,
+                        "status": trace.get("status"),
+                        "asserted_fields": trace.get("asserted_fields", []),
+                        "entrypoints": trace.get("entrypoints", []),
+                        "output_functions": trace.get("output_functions", []),
+                        "source_symbols": trace.get("source_symbols", []),
+                        "source_symbol_lines": trace.get("source_symbol_lines", {}),
+                        "selected_dispatch_branch": trace.get("selected_dispatch_branch"),
+                        "input_shape_hints": trace.get("input_shape_hints", []),
+                        "asserted_names": trace.get("asserted_names", []),
+                        "monkeypatched_targets": trace.get("monkeypatched_targets", []),
+                        "observed_calls": trace.get("observed_calls", []),
+                        "unmatched_monkeypatch_targets": trace.get("unmatched_monkeypatch_targets", []),
+                        "failure_site": trace.get("failure_site"),
+                        "basis": trace.get("basis"),
+                    })
+                    if trace.get("status") == "traced" and trace.get("source_symbols"):
+                        failing_source_symbols.setdefault(implementation_path, set()).update(
+                            trace["source_symbols"]
+                        )
+                        line_map = trace.get("source_symbol_lines", {})
+                        for symbol, line_numbers in line_map.items():
+                            failing_source_symbol_lines.setdefault(implementation_path, {}).setdefault(
+                                symbol, set(),
+                            ).update(line_numbers)
+            incident["test_source_traces"] = test_source_traces
+            for trace in test_source_traces:
+                implementation_path = trace.get("implementation_path")
+                if trace.get("status") == "traced" and isinstance(implementation_path, str):
+                    failing_source_paths.add(implementation_path)
+            for failed_test in failed_test_records:
+                failed_test.pop("_source_text", None)
+            for source_context in incident.get("source_contexts", []):
+                path = source_context.get("path")
+                if path in discovered_test_paths:
+                    continue
+                analysis = source_context.get("source_analysis") or {}
+                scopes = analysis.get("scope", []) if isinstance(analysis, dict) else []
+                names = {
+                    item.get("name") for item in scopes
+                    if isinstance(item, dict) and isinstance(item.get("name"), str)
+                }
+                if isinstance(path, str) and names:
+                    failing_source_symbols.setdefault(path, set()).update(names)
+            # Resolve changed Python symbols only for files already implicated by
+            # the failed source context. This keeps the additional API work bounded.
+            for commit in commits:
+                for changed_file in commit.get("files", []):
+                    path = changed_file.get("filename")
+                    patch = changed_file.get("patch")
+                    if path not in failing_source_paths or not path.endswith(".py") or not isinstance(patch, str):
+                        continue
+                    try:
+                        source_payload = request_json(
+                            f"/repos/{full_name}/contents/{quote(path, safe='/')}", token,
+                            {"ref": commit.get("sha")},
+                        )
+                        encoded = source_payload.get("content") if isinstance(source_payload, dict) else None
+                        if (not isinstance(source_payload, dict) or source_payload.get("encoding") != "base64"
+                                or not isinstance(encoded, str) or source_payload.get("size", 0) > 512 * 1024):
+                            changed_file["symbol_analysis_status"] = "source_unavailable"
+                            continue
+                        commit_source = base64.b64decode(encoded, validate=False).decode("utf-8", errors="replace")
+                        symbol_result = changed_python_symbols(commit_source, patch)
+                        changed_file["changed_symbols"] = symbol_result.get("changed_symbols", [])
+                        changed_file["changed_lines"] = symbol_result.get("changed_lines", [])
+                        changed_file["symbol_analysis_status"] = symbol_result.get("status")
+                    except (GitHubAPIError, ValueError, UnicodeError) as exc:
+                        changed_file["symbol_analysis_status"] = "failed"
+                        changed_file["symbol_analysis_error"] = str(exc)
+            candidates = (incident.get("test_candidates") or {}).get("matches", [])
+            failing_test_paths = {
+                item.get("test_file") for item in candidates
+                if isinstance(item.get("test_file"), str)
+            }
+            for failure in (incident.get("test_candidates") or {}).get("failed_tests", []):
+                if isinstance(failure.get("test_file"), str):
+                    failing_test_paths.add(failure["test_file"])
+            incident["regression_attribution"] = rank_regression_candidates(
+                commits, failing_source_paths=failing_source_paths,
+                failing_test_paths=failing_test_paths,
+                failing_source_symbols=failing_source_symbols,
+                failing_source_symbol_lines=failing_source_symbol_lines,
+            )
         else:
-            incident["test_source_traces"] = []
+            incident["regression_attribution"] = {
+                "status": "insufficient_commit_history",
+                "method": "changed-file overlap with failure source/test paths",
+                "causality": "not_assessed", "candidate_count": 0, "candidates": [],
+                "limitations": ["No commit-level candidate metadata was available in the comparison window."],
+            }
     except GitHubAPIError as exc:
         incident["comparison_status"] = "failed"
         incident["commit_comparison_status"] = "not_attempted"
         incident["evidence_errors"].append(f"previous successful run comparison: {exc}")
+    incident["findings"] = build_incident_findings(
+        full_name, incident, collected_at=utc_now().isoformat(),
+    )
     return incident
 
 
@@ -1081,7 +1360,7 @@ def discover_repositories(owner: str, token: str) -> tuple[list[dict[str, Any]],
 
 
 def select_repositories(
-    owner: str, token: str, selected: list[str],
+    owner: str, token: str, selected: list[str], *, allow_private: bool = False,
 ) -> tuple[list[dict[str, Any]], str, list[str]]:
     """Resolve only explicitly selected repositories; inaccessible targets are reported."""
     if not re.fullmatch(r"[A-Za-z0-9-]+", owner):
@@ -1114,9 +1393,9 @@ def select_repositories(
         if not isinstance(repo, dict) or repo.get("full_name", "").casefold() != full_name.casefold():
             errors.append("GitHub returned an unexpected repository record; selection skipped.")
             continue
-        if repo.get("private", False):
-            # Do not disclose private repository names in public artifacts or summaries.
-            errors.append("A private repository selection was skipped because this public workflow publishes reports and artifacts.")
+        if repo.get("private", False) and not allow_private:
+            # Public workflow/default remains private-safe; local scans require explicit opt-in.
+            errors.append("A private repository selection was skipped; use --include-private only for local, non-published reports.")
             continue
         if repo.get("archived", False):
             errors.append(f"{full_name}: archived repository skipped")
@@ -1162,12 +1441,13 @@ def event_key(kind: str, item_id: Any, updated_at: str | None) -> str:
 def record_event(
     events: list[dict[str, Any]], seen: dict[str, str], repo: str, kind: str,
     item_id: Any, updated_at: str | None, occurred_at: str | None, url: str | None,
-    summary: dict[str, Any],
+    summary: dict[str, Any], *, mark_seen: bool = True,
 ) -> None:
     key = f"{repo}:{event_key(kind, item_id, updated_at)}"
     if key in seen:
         return
-    seen[key] = utc_now().isoformat()
+    if mark_seen:
+        seen[key] = utc_now().isoformat()
     events.append({
         "repository": repo,
         "kind": kind,
@@ -1317,12 +1597,33 @@ def scan_repository(
                 },
             )
 
+    incident_evidence = repo_state.setdefault("incident_evidence", {})
+    if not isinstance(incident_evidence, dict):
+        incident_evidence = {}
+        repo_state["incident_evidence"] = incident_evidence
+    legacy_failure_keys = [
+        key for key in seen
+        if isinstance(key, str)
+        and key.startswith(f"{full_name}:workflow_failure:")
+        and key not in incident_evidence
+    ]
+    workflow_since = previous
+    if legacy_failure_keys:
+        legacy_times = []
+        for key in legacy_failure_keys:
+            parts = key.split(":", 3)
+            if len(parts) == 4:
+                observed_at = parse_time(seen.get(key), previous)
+                legacy_times.append(parse_time(parts[3], observed_at) - timedelta(minutes=5))
+        if legacy_times:
+            workflow_since = min([previous, *legacy_times])
     try:
-        runs, run_warnings = fetch_workflow_runs(full_name, token, previous)
+        runs, run_warnings = fetch_workflow_runs(full_name, token, workflow_since)
         warnings.extend(run_warnings)
     except GitHubAPIError as exc:
         if "HTTP 403" in str(exc) or "HTTP 404" in str(exc):
-            warnings.append(f"workflow runs are not accessible with this token: {exc}")
+            complete = False
+            errors.append(f"workflow runs are not accessible with this token; checkpoint withheld: {exc}")
             runs = []
         else:
             complete = False
@@ -1330,12 +1631,27 @@ def scan_repository(
             runs = []
     for run in runs:
         updated = parse_time(run.get("updated_at"), now)
-        if updated < previous or run.get("conclusion") not in FAILURE_CONCLUSIONS:
+        if updated < workflow_since or run.get("conclusion") not in FAILURE_CONCLUSIONS:
             continue
         failure_key = f"{full_name}:{event_key('workflow_failure', run.get('id'), run.get('updated_at'))}"
-        if failure_key in seen:
+        evidence_state = incident_evidence.get(failure_key)
+        if isinstance(evidence_state, dict) and evidence_state.get("status") == "complete":
             continue
+        # Legacy watcher state stored only a seen timestamp, not evidence completeness.
+        # Revisit those failures once and replace the old dedup marker with an explicit status.
+        seen.pop(failure_key, None)
         incident = build_ci_incident(full_name, token, run)
+        evidence_errors = incident.get("evidence_errors") or []
+        incident_evidence[failure_key] = {
+            "status": "pending" if evidence_errors else "complete",
+            "updated_at": run.get("updated_at"),
+        }
+        if evidence_errors:
+            complete = False
+            errors.append(
+                f"workflow failure run {run.get('id')} has incomplete incident evidence; "
+                "checkpoint withheld and evidence will be retried on the next scan"
+            )
         record_event(
             events, seen, full_name, "workflow_failure", run.get("id"), run.get("updated_at"),
             run.get("created_at"), run.get("html_url"),
@@ -1345,14 +1661,20 @@ def scan_repository(
                 "branch": run.get("head_branch"), "event": run.get("event"),
                 "incident": incident,
             },
+            mark_seen=not bool(evidence_errors),
         )
 
     if complete:
         repo_state["last_successful_scan"] = now.isoformat()
-    cutoff = (now - timedelta(days=90)).isoformat()
+    cutoff_time = now - timedelta(days=90)
+    cutoff = cutoff_time.isoformat()
     for key, timestamp in list(seen.items()):
         if not isinstance(timestamp, str) or timestamp < cutoff:
             del seen[key]
+    for key, evidence in list(incident_evidence.items()):
+        updated_at = evidence.get("updated_at") if isinstance(evidence, dict) else None
+        if not isinstance(updated_at, str) or parse_time(updated_at, now) < cutoff_time:
+            del incident_evidence[key]
     return events, errors, warnings, complete
 
 
@@ -1528,6 +1850,34 @@ def render_markdown(report: dict[str, Any]) -> str:
         "and failed GitHub Actions runs. Event records retain source URLs and are deduplicated "
         "using persistent per-repository state.", "",
     ])
+    for event in report.get("events", []):
+        incident = ((event.get("summary") or {}).get("incident") or {})
+        attribution = incident.get("regression_attribution")
+        if isinstance(attribution, dict):
+            lines.extend(["", "#### Regression attribution", "",
+                          f"- Status: {attribution.get('status', 'unknown')}",
+                          f"- Causality: {attribution.get('causality', 'not_assessed')}"])
+            for candidate in attribution.get("candidates", []):
+                lines.append(
+                    f"- `{candidate.get('sha')}` — {candidate.get('candidate_class', 'candidate')}; "
+                    f"overlap {candidate.get('overlap_type', 'unknown')}; "
+                    f"relevance {candidate.get('relevance_score', 'unscored')}; causality not established"
+                )
+        findings = incident.get("findings") or {}
+        if findings.get("claims"):
+            lines.extend(["", "#### Structured findings", ""])
+            evidence_by_id = {item["evidence_id"]: item for item in findings.get("evidence", [])}
+            for claim in findings["claims"]:
+                assessment = claim.get("assessment") or {}
+                lines.append(
+                    f"- **{claim.get('claim_type')}** ({assessment.get('disposition', 'unassessed')}; "
+                    f"confidence: {claim.get('confidence', {}).get('level', 'unassessed')}): "
+                    f"{claim.get('statement')}"
+                )
+                for evidence_id in claim.get("evidence_ids", []):
+                    record = evidence_by_id.get(evidence_id, {})
+                    if record.get("source_url"):
+                        lines.append(f"  - Evidence: {record['source_url']} (collected {record.get('collected_at')})")
     return "\n".join(lines)
 
 
@@ -1632,11 +1982,49 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, default=Path("watch-report"))
     parser.add_argument("--lookback-hours", type=int, default=24)
     parser.add_argument("--repositories", help="Comma-separated explicit owner/repository allowlist")
+    parser.add_argument(
+        "--private-local",
+        action="store_true",
+        help="Allow an explicit private-repository scan into a local-only, permission-restricted report directory",
+    )
     return parser.parse_args()
+
+
+def _prepare_private_local_paths(args: argparse.Namespace) -> None:
+    """Require an explicit local destination outside this public repository."""
+    if os.environ.get("GITHUB_ACTIONS", "").casefold() == "true":
+        raise ValueError("--private-local is disabled in GitHub Actions")
+    if not args.repositories:
+        raise ValueError("--private-local requires an explicit --repositories allowlist")
+    if not args.state_file.is_absolute() or not args.output_dir.is_absolute():
+        raise ValueError("--private-local requires absolute --state-file and --output-dir paths")
+
+    repository_root = Path(__file__).resolve().parents[1]
+    state_file = args.state_file.expanduser().resolve()
+    output_dir = args.output_dir.expanduser().resolve()
+    if state_file.is_relative_to(repository_root) or output_dir.is_relative_to(repository_root):
+        raise ValueError("Private report and state paths must be outside the AI Issue Lab repository")
+    private_root = state_file.parent
+    if output_dir == private_root or not output_dir.is_relative_to(private_root):
+        raise ValueError("Private --output-dir must be a child of the --state-file directory")
+
+    private_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(private_root, 0o700)
+    output_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(output_dir, 0o700)
+    args.state_file = state_file
+    args.output_dir = output_dir
 
 
 def main() -> int:
     args = parse_args()
+    private_local = bool(getattr(args, "private_local", False))
+    if private_local:
+        try:
+            _prepare_private_local_paths(args)
+        except (OSError, ValueError) as exc:
+            print(f"Private repository watch refused: {exc}", file=sys.stderr)
+            return 1
     token = os.environ.get("GITHUB_TOKEN", "")
     if not token:
         print("Repository watch failed: GITHUB_TOKEN is required", file=sys.stderr)
@@ -1648,7 +2036,9 @@ def main() -> int:
         discovery_errors: list[str] = []
         if args.repositories:
             selected = [item for item in args.repositories.split(",") if item.strip()]
-            repositories, discovery_scope, discovery_errors = select_repositories(args.owner, token, selected)
+            repositories, discovery_scope, discovery_errors = select_repositories(
+                args.owner, token, selected, allow_private=private_local,
+            )
         else:
             repositories, discovery_scope = discover_repositories(args.owner, token)
         if args.state_file.exists():
@@ -1677,7 +2067,11 @@ def main() -> int:
         state["schema_version"] = "1.1"
         state["last_scan_at"] = generated_at.isoformat()
         args.state_file.parent.mkdir(parents=True, exist_ok=True)
-        args.state_file.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        args.state_file.write_text(
+            json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        if private_local:
+            os.chmod(args.state_file, 0o600)
         report = {
             "schema_version": "1.1", "owner": args.owner,
             "generated_at": generated_at.isoformat(),
@@ -1690,7 +2084,10 @@ def main() -> int:
             "events": events, "errors": errors, "warnings": warnings,
             "alert_deliveries": [],
         }
-        write_report(report, args.output_dir)
+        report_paths = write_report(report, args.output_dir)
+        if private_local:
+            for report_path in report_paths:
+                os.chmod(report_path, 0o600)
     except (GitHubAPIError, OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"Repository watch failed: {exc}", file=sys.stderr)
         return 1
