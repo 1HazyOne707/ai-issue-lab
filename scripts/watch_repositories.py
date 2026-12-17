@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import io
 import json
@@ -18,6 +19,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from scripts.code_intelligence import (
     analyze_python_source, extract_python_fixture_contexts, extract_python_symbol_contexts,
+    trace_test_to_source,
 )
 
 API_ROOT = "https://api.github.com"
@@ -484,6 +486,154 @@ def fetch_source_contexts(
     return contexts
 
 
+_PYTEST_FAILURE_NODEID = re.compile(
+    r"^\s*(?:FAILED|ERROR)\s+(?P<nodeid>(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.py::[^\s]+)"
+)
+
+
+def extract_failed_test_nodeids(log_excerpts: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Extract exact pytest node IDs from bounded failed-step log excerpts."""
+    found: dict[str, dict[str, str]] = {}
+    for excerpt in log_excerpts:
+        text = excerpt.get("excerpt")
+        if not isinstance(text, str):
+            continue
+        for line in text.splitlines():
+            normalized = re.sub(r"\x1b\[[0-9;]*m", "", line)
+            normalized = re.sub(r"^\d{4}-\d{2}-\d{2}T[0-9:.]+Z\s*", "", normalized)
+            match = _PYTEST_FAILURE_NODEID.match(normalized)
+            if not match:
+                continue
+            nodeid = match.group("nodeid").rstrip(".,;:")
+            test_file, test_id = nodeid.split("::", 1)
+            parts = PurePosixPath(test_file).parts
+            if not test_id or test_file.startswith("/") or any(part in {"", ".", ".."} for part in parts):
+                continue
+            found.setdefault(nodeid, {
+                "nodeid": nodeid, "test_file": test_file, "test_id": test_id,
+                "job": str(excerpt.get("job") or ""),
+                "step": str(excerpt.get("step") or ""),
+            })
+    return list(found.values())[:100]
+
+
+def _pytest_nodeid_exists(source: str, test_id: str) -> bool:
+    """Verify a pytest function/class chain exists in source without importing it."""
+    parts = test_id.split("::")
+    if not parts or any(not part for part in parts):
+        return False
+    parts[-1] = re.sub(r"\[.*\]$", "", parts[-1])
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as exc:
+        raise ValueError(f"failed test source is not valid Python: {exc.msg}") from exc
+    body = tree.body
+    for index, name in enumerate(parts):
+        wanted = (ast.ClassDef,) if index < len(parts) - 1 else (
+            ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef
+        )
+        node = next((item for item in body if isinstance(item, wanted) and item.name == name), None)
+        if node is None:
+            return False
+        if index < len(parts) - 1:
+            if not isinstance(node, ast.ClassDef):
+                return False
+            body = node.body
+    return True
+
+
+def _fetch_python_source_at_revision(
+    full_name: str, token: str, ref_sha: str, path: str,
+) -> str | None:
+    payload = request_json(
+        f"/repos/{full_name}/contents/{quote(path, safe='/')}", token,
+        {"ref": ref_sha},
+    )
+    if (not isinstance(payload, dict) or payload.get("encoding") != "base64"
+            or not isinstance(payload.get("content"), str)
+            or payload.get("size", 0) > 512 * 1024):
+        return None
+    try:
+        return base64.b64decode(payload["content"], validate=False).decode("utf-8", errors="replace")
+    except (ValueError, UnicodeError):
+        return None
+
+
+def trace_failed_tests(
+    full_name: str, token: str, ref_sha: str,
+    log_excerpts: list[dict[str, Any]], source_contexts: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Trace verified pytest failures into implementation files referenced by the traceback."""
+    traces: list[dict[str, Any]] = []
+    implementation_cache: dict[str, str | None] = {}
+    for failure in extract_failed_test_nodeids(log_excerpts):
+        try:
+            test_source = _fetch_python_source_at_revision(
+                full_name, token, ref_sha, failure["test_file"],
+            )
+        except GitHubAPIError:
+            test_source = None
+        if test_source is None:
+            traces.append({"nodeid": failure["nodeid"], "status": "test_source_unavailable"})
+            continue
+        test_name = failure["test_id"].split("::")[-1].split("[")[0]
+        try:
+            if not _pytest_nodeid_exists(test_source, failure["test_id"]):
+                traces.append({"nodeid": failure["nodeid"], "status": "test_not_found_in_failed_commit_source"})
+                continue
+        except ValueError:
+            traces.append({"nodeid": failure["nodeid"], "status": "test_source_parse_error"})
+            continue
+        implementation_contexts = [
+            item for item in source_contexts
+            if isinstance(item.get("path"), str) and item["path"].endswith(".py")
+            and not _is_test_source_path(item["path"])
+            and item.get("status") == "available"
+        ][:10]
+        if not implementation_contexts:
+            traces.append({"nodeid": failure["nodeid"], "status": "implementation_source_not_identified"})
+            continue
+        for context in implementation_contexts:
+            implementation_path = context["path"]
+            if implementation_path not in implementation_cache:
+                try:
+                    implementation_cache[implementation_path] = _fetch_python_source_at_revision(
+                        full_name, token, ref_sha, implementation_path,
+                    )
+                except GitHubAPIError:
+                    implementation_cache[implementation_path] = None
+            implementation_source = implementation_cache[implementation_path]
+            if implementation_source is None:
+                traces.append({
+                    "nodeid": failure["nodeid"], "implementation_path": implementation_path,
+                    "status": "implementation_source_unavailable",
+                })
+                continue
+            trace = trace_test_to_source(
+                test_source, test_name, implementation_source,
+                PurePosixPath(implementation_path).stem,
+                failure_line=context.get("line") if isinstance(context.get("line"), int) else None,
+            )
+            traces.append({
+                "nodeid": failure["nodeid"], "test_file": failure["test_file"],
+                "implementation_path": implementation_path,
+                "status": trace.get("status"),
+                "asserted_fields": trace.get("asserted_fields", []),
+                "entrypoints": trace.get("entrypoints", []),
+                "reachable_functions": trace.get("reachable_functions", []),
+                "output_functions": trace.get("output_functions", []),
+                "source_symbols": trace.get("source_symbols", []),
+                "source_symbol_lines": trace.get("source_symbol_lines", {}),
+                "asserted_names": trace.get("asserted_names", []),
+                "monkeypatched_targets": trace.get("monkeypatched_targets", []),
+                "observed_calls": trace.get("observed_calls", []),
+                "unmatched_monkeypatch_targets": trace.get("unmatched_monkeypatch_targets", []),
+                "failure_site": trace.get("failure_site"),
+                "basis": "static AST and same-module call graph; target code not executed",
+            })
+    return traces
+
+
 def _is_test_source_path(path: str) -> bool:
     parts = PurePosixPath(path).parts
     name = PurePosixPath(path).name
@@ -869,6 +1019,18 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
                 incident["evidence_errors"].append(f"production implementation context: {exc}")
         else:
             incident["implementation_context_status"] = "unavailable_no_changed_files_or_failed_sha"
+
+        if incident.get("head_sha") and incident.get("log_excerpts"):
+            try:
+                incident["test_source_traces"] = trace_failed_tests(
+                    full_name, token, str(incident["head_sha"]),
+                    incident["log_excerpts"], incident["source_contexts"],
+                )
+            except GitHubAPIError as exc:
+                incident["test_source_traces"] = []
+                incident["evidence_errors"].append(f"test-to-source tracing: {exc}")
+        else:
+            incident["test_source_traces"] = []
     except GitHubAPIError as exc:
         incident["comparison_status"] = "failed"
         incident["commit_comparison_status"] = "not_attempted"
@@ -1253,6 +1415,14 @@ def render_markdown(report: dict[str, Any]) -> str:
                     for candidate in test_candidates.get("matches", []):
                         lines.append(f"  - `{candidate['source_file']}` → `{candidate['test_file']}` (filename convention only; not executed)")
                 lines.append(f"- Source context: {incident.get('source_context_status', 'not_attempted')}")
+                for trace in incident.get("test_source_traces", []):
+                    lines.append(
+                        f"- Test-to-source trace: `{trace.get('nodeid')}` → `{trace.get('implementation_path')}`; "
+                        f"status `{trace.get('status')}`; asserted fields {trace.get('asserted_fields', [])}; "
+                        f"monkeypatch targets {trace.get('monkeypatched_targets', [])}; "
+                        f"unmatched targets {trace.get('unmatched_monkeypatch_targets', [])}; "
+                        f"failure site {trace.get('failure_site')}"
+                    )
                 for source_context in incident.get("source_contexts", []):
                     lines.extend(["", f"**Source: `{source_context.get('path')}` line {source_context.get('line')}**"])
                     if source_context.get("source_url"):
