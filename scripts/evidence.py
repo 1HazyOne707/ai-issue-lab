@@ -170,12 +170,13 @@ def build_incident_findings(
     def add_observation(
         statement: str, source_kind: str, source_url: str, content: Any,
         confidence_basis: str = "Directly retrieved GitHub source record.",
+        commit_sha: str | None = None,
     ) -> None:
         if not source_url:
             return
         record = make_evidence(
             source_kind=source_kind, source_url=source_url, repository=repository,
-            commit_sha=incident.get("head_sha"), collected_at=collected_at, content=content,
+            commit_sha=commit_sha or incident.get("head_sha"), collected_at=collected_at, content=content,
         )
         evidence.append(record)
         claims.append(make_claim(
@@ -227,7 +228,9 @@ def build_incident_findings(
                 {
                     "run_id": incident.get("run_id"),
                     "repository": repository,
-                    "commit_sha": incident.get("head_sha"),
+                    "head_sha": incident.get("head_sha"),
+                    "tested_commit_sha": test.get("tested_commit_sha"),
+                    "base_sha": test.get("base_sha"),
                     "test_id": test_id,
                     "test_outcome": "failed",
                     "observed_call_count": test.get("call_count", len(calls)),
