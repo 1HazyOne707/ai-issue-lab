@@ -29,6 +29,7 @@ if __package__:
         analyze_python_source, changed_python_symbols, extract_python_fixture_contexts,
         extract_python_symbol_contexts, trace_test_to_source,
     )
+    from .runtime_evidence import ARTIFACT_NAME_PREFIX, parse_runtime_trace_archives
     from .evidence import build_incident_findings
     from .attribution import rank_regression_candidates
 else:
@@ -36,6 +37,7 @@ else:
         analyze_python_source, changed_python_symbols, extract_python_fixture_contexts,
         extract_python_symbol_contexts, trace_test_to_source,
     )
+    from runtime_evidence import ARTIFACT_NAME_PREFIX, parse_runtime_trace_archives
     from evidence import build_incident_findings
     from attribution import rank_regression_candidates
 
@@ -175,6 +177,85 @@ def fetch_workflow_jobs(full_name: str, run_id: int, token: str) -> list[dict[st
         if len(page_jobs) < PAGE_SIZE:
             return jobs
     raise GitHubAPIError("workflow jobs pagination reached the 100-page safety limit")
+
+
+def fetch_tracer_tree_runtime_evidence(
+    full_name: str,
+    token: str,
+    run: dict[str, Any],
+    failed_test_ids: set[str],
+) -> dict[str, Any]:
+    """Fetch and validate opt-in Tracer Tree artifacts attached to this exact Actions run."""
+    run_id = run.get("id")
+    head_sha = run.get("head_sha")
+    if not isinstance(run_id, int) or not isinstance(head_sha, str) or not head_sha:
+        return {"status": "missing_incident_identity", "failed_tests": []}
+    if not failed_test_ids:
+        return {"status": "no_failed_test_ids", "failed_tests": []}
+
+    payload = request_json(
+        f"/repos/{full_name}/actions/runs/{run_id}/artifacts", token,
+        {"per_page": 100, "page": 1},
+    )
+    if not isinstance(payload, dict) or not isinstance(payload.get("artifacts"), list):
+        raise GitHubAPIError("workflow runtime artifact response is missing artifacts array")
+
+    matching = []
+    for artifact in payload["artifacts"]:
+        if not isinstance(artifact, dict):
+            continue
+        name = artifact.get("name")
+        if not isinstance(name, str) or not name.startswith(ARTIFACT_NAME_PREFIX):
+            continue
+        if artifact.get("expired") is True:
+            continue
+        workflow_run = artifact.get("workflow_run")
+        if isinstance(workflow_run, dict) and workflow_run.get("id") not in (None, run_id):
+            continue
+        if not isinstance(artifact.get("id"), int):
+            continue
+        matching.append(artifact)
+
+    if not matching:
+        return {
+            "status": "not_provided",
+            "repository": full_name,
+            "commit_sha": head_sha,
+            "run_id": run_id,
+            "failed_tests": [],
+        }
+
+    archives: list[bytes] = []
+    artifact_names: list[str] = []
+    total_downloaded = 0
+    incomplete = len(matching) > 20
+    for artifact in matching[:20]:
+        size = artifact.get("size_in_bytes")
+        if isinstance(size, int) and size > MAX_LOG_ARCHIVE_BYTES:
+            incomplete = True
+            continue
+        archive = request_bytes(
+            f"/repos/{full_name}/actions/artifacts/{artifact['id']}/zip", token,
+        )
+        total_downloaded += len(archive)
+        if total_downloaded > MAX_LOG_ARCHIVE_BYTES:
+            incomplete = True
+            break
+        archives.append(archive)
+        artifact_names.append(artifact.get("name", ""))
+
+    parsed = parse_runtime_trace_archives(
+        archives,
+        expected_repository=full_name,
+        expected_commit_sha=head_sha,
+        expected_run_id=run_id,
+        expected_run_attempt=run.get("run_attempt") if isinstance(run.get("run_attempt"), int) else None,
+        failed_test_ids=failed_test_ids,
+    )
+    parsed["artifact_names"] = artifact_names
+    if incomplete:
+        parsed["status"] = "partial"
+    return parsed
 
 
 def _normalise_log_name(value: str) -> str:
