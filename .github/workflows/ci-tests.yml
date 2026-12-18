@@ -3,7 +3,7 @@ name: AI Issue Lab Tests
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, e2e/tracer-tree-runtime]
 
 permissions:
   contents: read
@@ -35,3 +35,60 @@ jobs:
 
       - name: Run full test suite
         run: python -m pytest -q
+
+  tracer-tree-runtime-e2e:
+    if: github.ref == 'refs/heads/e2e/tracer-tree-runtime'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out AI Issue Lab
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies
+        run: python -m pip install -r requirements-test.txt
+
+      - name: Check out pinned Tracer Tree producer
+        uses: actions/checkout@v4
+        with:
+          repository: 1HazyOne707/tracer-tree
+          ref: 30be8f65e851f81e52b6c4e2a8dbc6a6299c76b6
+          path: .tracer-tree
+          persist-credentials: false
+
+      - name: Create controlled failing runtime probe
+        run: |
+          cat > tests/test_tracer_tree_runtime_e2e_probe.py <<'PY'
+          from pathlib import Path
+
+          from scripts.runtime_evidence import _safe_relative_source_path
+
+
+          def test_tracer_tree_runtime_e2e_controlled_failure():
+              workspace = Path.cwd()
+              source = workspace / "scripts" / "runtime_evidence.py"
+              observed = _safe_relative_source_path(str(source), str(workspace))
+              assert observed == "deliberately-not-the-observed-path.py"
+          PY
+
+      - name: Run the controlled failure under Tracer Tree
+        env:
+          PYTHONPATH: ${{ github.workspace }}/.tracer-tree
+          TRACER_TREE_LOG_DIR: ${{ runner.temp }}/tracer-tree-logs
+          TRACER_TREE_PROJECT: ${{ github.repository }}
+        run: python -m pytest -p tracer_pytest_plugin -q tests/test_tracer_tree_runtime_e2e_probe.py
+
+      - name: Upload Tracer Tree runtime trace
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tracer-tree-runtime-${{ github.run_id }}-runtime-e2e
+          path: ${{ runner.temp }}/tracer-tree-logs/*.jsonl
+          if-no-files-found: error
+          retention-days: 7
