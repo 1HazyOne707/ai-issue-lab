@@ -15,7 +15,7 @@ At the integration base, AI Issue Lab had static AST-based test-to-source tracin
 |---|---|---|
 | `scripts/code_intelligence.py` | Static test-to-source AST/call analysis. | Still reports `execution: not_executed`; it is not runtime tracing. |
 | `scripts/watch_repositories.py` | Retrieves Tracer Tree artifacts attached to the exact failed Actions run and links them to failed pytest node IDs. | Requires exact run/commit identity and failed test matching; no artifact means no runtime evidence. |
-| `scripts/runtime_evidence.py` | Parses bounded JSONL artifacts and validates schema, repository, PR head SHA, run/attempt, test start/end/outcome and repository-relative source paths; retains the actual tested commit SHA separately. | Does not execute artifact contents; rejects mismatched or incomplete provenance. |
+| `scripts/runtime_evidence.py` | Parses bounded JSONL artifacts and validates schema, repository, PR head SHA, run/attempt, test start/end/outcome and workspace-confined repository-relative source paths on POSIX and Windows runners; retains the actual tested commit SHA separately. | Does not execute artifact contents; rejects mismatched or incomplete provenance. |
 | `scripts/evidence.py` | Adds verified Tracer Tree function-call records as source-linked observations. | Claim text and provenance basis explicitly say execution association is not causation. |
 | `scripts/attribution.py` | Ranks commits by changed-file/symbol/line overlap. | Still static correlation; runtime calls do not automatically become causal attribution. |
 | `tests/test_failure_tracing.py` | Tests existing static failed-test extraction and AST tracing. | Does not test runtime tracing. |
@@ -42,7 +42,7 @@ See [the CI instrumentation instructions](tracer-tree-ci-instrumentation.md).
 
 ## Not yet verified
 
-- AI Issue Lab CI passed at head `2c5dc5e90ed6e776edfa377bd09c57ac08acccc4`: byte-compilation passed; full suite reported 257 passed and 5 subtests passed.
+- AI Issue Lab CI passed at head `2eab3898964ff9b3ddad41777f30bf8283a1dec5`: byte-compilation passed; full suite reported 258 passed and 5 subtests passed.
 - No real monitored repository workflow has been instrumented.
 - No live Tracer Tree artifact has been retrieved from a real failed CI run.
 - Tracer Tree PR #29 is not merged; a monitored repository should not adopt the producer until its code is approved.
