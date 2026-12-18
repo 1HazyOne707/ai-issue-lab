@@ -167,7 +167,10 @@ def build_incident_findings(
     evidence: list[dict[str, Any]] = []
     claims: list[dict[str, Any]] = []
 
-    def add_observation(statement: str, source_kind: str, source_url: str, content: Any) -> None:
+    def add_observation(
+        statement: str, source_kind: str, source_url: str, content: Any,
+        confidence_basis: str = "Directly retrieved GitHub source record.",
+    ) -> None:
         if not source_url:
             return
         record = make_evidence(
@@ -177,7 +180,7 @@ def build_incident_findings(
         evidence.append(record)
         claims.append(make_claim(
             claim_type="observation", statement=statement, evidence_ids=[record["evidence_id"]],
-            confidence_level="high", confidence_basis="Directly retrieved GitHub source record.",
+            confidence_level="high", confidence_basis=confidence_basis,
             definitive=True, created_at=collected_at,
         ))
 
@@ -234,6 +237,10 @@ def build_incident_findings(
                     "jobs": test.get("jobs", []),
                     "runtime_evidence_status": runtime.get("status"),
                 },
+                confidence_basis=(
+                    "Tracer Tree artifact was attached to the exact GitHub Actions run; "
+                    "repository, commit, run attempt, schema, and failed pytest node ID matched."
+                ),
             )
 
     assessed_claims = [assess_claim(claim, evidence, now=collected_at) for claim in claims]
