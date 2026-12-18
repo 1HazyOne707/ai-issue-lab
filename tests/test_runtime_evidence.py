@@ -1,7 +1,9 @@
 import io
 import json
 import zipfile
+from unittest.mock import patch
 
+from scripts import watch_repositories
 from scripts.runtime_evidence import parse_runtime_trace_archives
 
 
@@ -145,3 +147,63 @@ def test_requires_failed_test_outcome_not_only_a_call():
 
     assert result["status"] == "no_matching_failed_test_events"
     assert result["failed_tests"] == []
+
+def test_watcher_fetches_only_run_scoped_tracer_tree_artifacts():
+    run = {
+        "id": RUN_ID,
+        "head_sha": COMMIT,
+        "run_attempt": RUN_ATTEMPT,
+    }
+    artifact_payload = {
+        "artifacts": [{
+            "id": 88,
+            "name": "tracer-tree-runtime-12345-tests-0",
+            "expired": False,
+            "size_in_bytes": 2048,
+            "workflow_run": {"id": RUN_ID},
+        }, {
+            "id": 89,
+            "name": "unrelated-artifact",
+            "expired": False,
+            "size_in_bytes": 1024,
+            "workflow_run": {"id": RUN_ID},
+        }],
+    }
+    with patch.object(
+        watch_repositories, "request_json", return_value=artifact_payload,
+    ) as list_artifacts, patch.object(
+        watch_repositories, "request_bytes", return_value=_archive(_valid_events()),
+    ) as download:
+        result = watch_repositories.fetch_tracer_tree_runtime_evidence(
+            REPOSITORY, "token", run, {FAILED_NODEID},
+        )
+
+    assert result["status"] == "verified"
+    assert result["failed_tests"][0]["test_id"] == FAILED_NODEID
+    assert list_artifacts.call_args.args[0] == (
+        f"/repos/{REPOSITORY}/actions/runs/{RUN_ID}/artifacts"
+    )
+    assert download.call_count == 1
+    assert download.call_args.args[0] == (
+        f"/repos/{REPOSITORY}/actions/artifacts/88/zip"
+    )
+
+
+def test_watcher_does_not_download_artifacts_from_another_run():
+    run = {"id": RUN_ID, "head_sha": COMMIT, "run_attempt": RUN_ATTEMPT}
+    payload = {"artifacts": [{
+        "id": 90,
+        "name": "tracer-tree-runtime-previous",
+        "expired": False,
+        "workflow_run": {"id": RUN_ID + 1},
+    }]}
+    with patch.object(watch_repositories, "request_json", return_value=payload), patch.object(
+        watch_repositories, "request_bytes",
+    ) as download:
+        result = watch_repositories.fetch_tracer_tree_runtime_evidence(
+            REPOSITORY, "token", run, {FAILED_NODEID},
+        )
+
+    assert result["status"] == "not_provided"
+    download.assert_not_called()
+
