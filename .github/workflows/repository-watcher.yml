@@ -1,6 +1,8 @@
 name: Repository Watcher
 
 on:
+  push:
+    branches: [e2e/tracer-tree-runtime]
   schedule:
     - cron: '*/5 * * * *'
   workflow_dispatch:
@@ -53,7 +55,7 @@ jobs:
             git fetch origin watcher-state
             git show FETCH_HEAD:watcher-state.json > "$RUNNER_TEMP/watcher-state.json"
           else
-            printf '%s\n' '{"schema_version":"1.0","repositories":{}}' > "$RUNNER_TEMP/watcher-state.json"
+            printf '%s\\n' '{"schema_version":"1.0","repositories":{}}' > "$RUNNER_TEMP/watcher-state.json"
           fi
 
       - name: Collect repository activity
@@ -61,13 +63,13 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.WATCHER_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
           OWNER: ${{ github.event.inputs.owner || '1HazyOne707' }}
           LOOKBACK_HOURS: ${{ github.event.inputs.lookback_hours || '24' }}
-          SELECTED_REPOSITORIES: ${{ github.event.inputs.repositories || vars.WATCHED_REPOSITORIES || '' }}
+          SELECTED_REPOSITORIES: ${{ github.event_name == 'push' && '1HazyOne707/ai-issue-lab' || github.event.inputs.repositories || vars.WATCHED_REPOSITORIES || '' }}
         run: |
-          python -m scripts.watch_repositories \
-            --owner "$OWNER" \
-            --lookback-hours "$LOOKBACK_HOURS" \
-            --state-file "$RUNNER_TEMP/watcher-state.json" \
-            --output-dir watcher-report \
+          python -m scripts.watch_repositories \\
+            --owner "$OWNER" \\
+            --lookback-hours "$LOOKBACK_HOURS" \\
+            --state-file "$RUNNER_TEMP/watcher-state.json" \\
+            --output-dir watcher-report \\
             ${SELECTED_REPOSITORIES:+--repositories "$SELECTED_REPOSITORIES"}
 
       - name: Add report to workflow summary
@@ -87,7 +89,7 @@ jobs:
           retention-days: 30
 
       - name: Persist watcher checkpoint
-        if: success()
+        if: success() && github.event_name != 'push'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
