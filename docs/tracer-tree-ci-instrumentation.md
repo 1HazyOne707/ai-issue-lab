@@ -56,9 +56,10 @@ The AI Issue Lab watcher:
 2. Lists artifacts attached to that same run and selects only the Tracer Tree name prefix.
 3. Downloads bounded ZIP artifacts without executing their contents.
 4. Requires schema version `1.0` and a `ci_run_context` matching repository, commit SHA, run ID and, when available, run attempt.
-5. Requires the exact failed pytest node ID to have both start/end records and a recorded `failed` outcome.
-6. Retains only source paths inside the recorded CI workspace, converts them to repository-relative paths, and keeps function-call metadata.
-7. Adds the result to structured evidence as an observation. It explicitly does not claim that a recorded function caused the failure.
+5. Verifies the PR head SHA against the workflow run, retains the actual checked-out/tested SHA separately (which can be a synthetic PR merge commit), and checks run attempt and schema.
+6. Requires the exact failed pytest node ID to have both start/end records and a recorded `failed` outcome.
+7. Retains only source paths inside the recorded CI workspace, converts them to repository-relative paths, and keeps function-call metadata.
+8. Adds the result to structured evidence as an observation. It explicitly does not claim that a recorded function caused the failure.
 
 If the artifact is absent, expired, malformed, too large, missing provenance, or mismatched to the run/commit/test, the watcher reports the corresponding unavailable/partial/rejected status and does not promote those events as verified runtime evidence.
 
