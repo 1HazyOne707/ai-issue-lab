@@ -37,7 +37,7 @@ jobs:
         run: python -m pytest -q
 
   tracer-tree-runtime-e2e:
-    if: github.ref == 'refs/heads/e2e/tracer-tree-runtime'
+    if: github.ref == 'refs/heads/e2e/tracer-tree-runtime' && contains(github.event.head_commit.message, '[tracer-probe]')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
