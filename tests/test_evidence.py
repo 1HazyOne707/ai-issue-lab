@@ -134,7 +134,7 @@ class EvidenceContractTests(unittest.TestCase):
             if runtime[0]["evidence_id"] in item["evidence_ids"]
         )
         self.assertIn("does not establish causation", claim["statement"])
-        self.assertIn("failed pytest node ID matched", claim["confidence_basis"])
+        self.assertIn("failed pytest node ID matched", claim["confidence"]["basis"])
         self.assertEqual(claim["claim_type"], "observation")
 
     def test_incident_builder_does_not_promote_partial_runtime_artifacts(self):
