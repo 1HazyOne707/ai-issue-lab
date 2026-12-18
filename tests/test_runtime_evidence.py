@@ -13,6 +13,8 @@ REPOSITORY = "acme/project"
 COMMIT = "a" * 40
 RUN_ID = 12345
 RUN_ATTEMPT = 2
+TESTED_COMMIT = "b" * 40
+BASE_COMMIT = "c" * 40
 WORKSPACE = "/home/runner/work/project/project"
 FAILED_NODEID = "tests/test_engine.py::test_failure"
 
@@ -42,6 +44,10 @@ def _valid_events():
         _event("ci_run_context", {
             "repository": REPOSITORY,
             "commit_sha": COMMIT,
+            "head_sha": COMMIT,
+            "tested_commit_sha": TESTED_COMMIT,
+            "base_sha": BASE_COMMIT,
+            "event": "pull_request",
             "run_id": str(RUN_ID),
             "run_attempt": str(RUN_ATTEMPT),
             "workflow": "CI",
@@ -96,6 +102,8 @@ def test_accepts_matching_ci_provenance_and_only_safe_failed_test_calls():
     assert result["failed_tests"] == [{
         "test_id": FAILED_NODEID,
         "outcome": "failed",
+        "tested_commit_sha": TESTED_COMMIT,
+        "base_sha": BASE_COMMIT,
         "call_count": 1,
         "calls": [{
             "file": "src/engine.py",
