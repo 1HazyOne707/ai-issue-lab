@@ -120,6 +120,17 @@ def test_accepts_matching_ci_provenance_and_only_safe_failed_test_calls():
     assert "args_preview" not in json.dumps(result)
 
 
+def test_normalizes_windows_workspace_source_paths():
+    events = _valid_events()
+    events[0]["payload"]["workspace"] = r"C:\\a\\project\\project"
+    events[2]["payload"]["file"] = r"C:\\a\\project\\project\\src\\engine.py"
+
+    result = _parse(_archive(events))
+
+    assert result["status"] == "verified"
+    assert result["failed_tests"][0]["calls"][0]["file"] == "src/engine.py"
+
+
 def test_rejects_artifact_with_wrong_commit_provenance():
     events = _valid_events()
     events[0]["payload"]["commit_sha"] = "b" * 40
