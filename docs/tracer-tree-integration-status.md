@@ -1,37 +1,53 @@
-# Tracer Tree integration boundary
+# Tracer Tree integration status
 
-**Status:** VERIFIED IN INSPECTED SOURCE  
-**Inspected branch:** `integration/ai-issue-lab-current`  
-**Inspected base commit:** `64cf00ce8b67618d8c0ed386efe7f62c127a3e93`  
-**Recorded:** 2026-12-18  
-**Change type:** documentation/file metadata only; no runtime behavior changed.
+**Status:** OPT-IN CONSUMER IMPLEMENTED ON AUDIT BRANCH; END-TO-END LIVE ARTIFACT VALIDATION PENDING  
+**AI Issue Lab branch:** `audit/tracer-tree-evidence-boundary`  
+**Integration base:** `integration/ai-issue-lab-current` at `64cf00ce8b67618d8c0ed386efe7f62c127a3e93`  
+**Recorded:** 2026-12-18
 
-## Finding
+## Verified original boundary
 
-The inspected AI Issue Lab CI failure-investigation path does not contain a Tracer Tree runtime-event adapter or importer. The existing test-to-source trace is static AST analysis.
+At the integration base, AI Issue Lab had static AST-based test-to-source tracing only. It did not collect runtime events or consume Tracer Tree artifacts. The static path remains in place and has not been replaced.
 
-## Existing responsibilities
+## Current implementation on this audit branch
 
-| File | Verified responsibility | Boundary |
+| File | Responsibility | Evidence boundary |
 |---|---|---|
-| `scripts/code_intelligence.py` | `trace_test_to_source()` statically follows supported test assertions and same-module call relationships. | Explicitly reports `execution: not_executed`; no runtime event capture. |
-| `scripts/watch_repositories.py` | Extracts failed pytest/unittest records, verifies test identities against the failed commit, retrieves source context, and stores static results in `incident.test_source_traces`. | Calls the static tracer; no Tracer Tree event import or runtime-to-test association found in this path. |
-| `scripts/evidence.py` | `build_incident_findings()` creates source-linked observations from workflow runs, jobs, and source contexts. | Does not currently consume `incident.test_source_traces` or runtime trace events. |
-| `scripts/attribution.py` | Ranks regression candidates by changed-file, symbol, and line overlap. | Static correlation only; it does not establish causation or provide runtime traces. |
-| `tests/test_failure_tracing.py` | Exercises failed-test extraction, source verification, and static test-to-source tracing. | These tests do not validate Tracer Tree or runtime event collection. |
-| `README.md` | Describes the current CI source investigation and test-to-source behavior. | Updated to link to this scoped status record. |
+| `scripts/code_intelligence.py` | Static test-to-source AST/call analysis. | Still reports `execution: not_executed`; it is not runtime tracing. |
+| `scripts/watch_repositories.py` | Retrieves Tracer Tree artifacts attached to the exact failed Actions run and links them to failed pytest node IDs. | Requires exact run/commit identity and failed test matching; no artifact means no runtime evidence. |
+| `scripts/runtime_evidence.py` | Parses bounded JSONL artifacts and validates schema, repository, commit, run/attempt, test start/end/outcome and repository-relative source paths. | Does not execute artifact contents; rejects mismatched or incomplete provenance. |
+| `scripts/evidence.py` | Adds verified Tracer Tree function-call records as source-linked observations. | Claim text and provenance basis explicitly say execution association is not causation. |
+| `scripts/attribution.py` | Ranks commits by changed-file/symbol/line overlap. | Still static correlation; runtime calls do not automatically become causal attribution. |
+| `tests/test_failure_tracing.py` | Tests existing static failed-test extraction and AST tracing. | Does not test runtime tracing. |
+| `tests/test_runtime_evidence.py` | Tests artifact parsing, provenance rejection, path containment, and run-scoped artifact retrieval. | Synthetic fixture tests; not a live GitHub artifact test. |
+| `tests/test_evidence.py` | Tests verified runtime-observation promotion and refusal to promote partial artifacts. | Does not assert causation. |
+| `.github/workflows/ci-tests.yml` | Runs the full test suite on pull requests and pushes to main. | Added as an isolated test workflow; does not alter the repository watcher workflow. |
 
-## What is not established
+## Producer dependency
 
-- Whether another branch, unpushed local checkout, or uninspected file contains a Tracer Tree adapter.
-- Whether any historical Tracer Tree adapter was previously tested or used outside this inspected path.
-- Whether Coverage.py, pytest-cov, FauxPy, or PyTCTracer are already present in uninspected branches or environments.
-- Whether Tracer Tree can be reused or redistributed under an applicable license.
+Tracer Tree's opt-in pytest plugin is in draft [PR #29](https://github.com/1HazyOne707/tracer-tree/pull/29). It records pytest node IDs/outcomes, tags function-call events, suppresses argument/return previews, and emits GitHub Actions repository/commit/run provenance.
 
-## Integration consequence
+**Tracer Tree CI:** the PR-head workflow passed byte-compilation and tests on Python 3.11, 3.12 and 3.13. The PR remains unmerged.
 
-Do not describe the existing static AST trace as Tracer Tree integration or runtime tracing. Any future runtime-evidence work must be added as a distinct evidence source and must preserve the existing static trace as a separate evidence type. Test identity, commit identity, runtime event provenance, and collection limitations must remain explicit. No replacement of the existing static tracer is implied.
+## How the complete path works
 
-## Validation status
+1. A monitored repository opts in by running pytest with `tracer_pytest_plugin`.
+2. The job uploads a `tracer-tree-runtime-*` artifact even when pytest fails.
+3. AI Issue Lab retrieves artifacts attached to that same workflow run.
+4. It verifies repository, commit SHA, run ID, run attempt, schema version and exact failed pytest node ID.
+5. It converts only in-workspace function-call paths to repository-relative observations.
+6. The existing evidence builder stores those observations separately from static AST traces and regression-candidate ranking.
 
-This commit changes only module docstrings/comments and documentation. No tests were run as part of this documentation-only update. The source behavior has not been modified or newly validated by this record.
+See [the CI instrumentation instructions](tracer-tree-ci-instrumentation.md).
+
+## Not yet verified
+
+- AI Issue Lab's new CI workflow has not yet completed against this branch.
+- No real monitored repository workflow has been instrumented.
+- No live Tracer Tree artifact has been retrieved from a real failed CI run.
+- Tracer Tree PR #29 is not merged; a monitored repository should not adopt the producer until its code is approved.
+- Runtime function-call observations are not statement/branch coverage and do not prove the root cause.
+
+## Change safety
+
+All integration changes are on the separate audit branch. The existing integration branch and production watcher workflow were not modified. No monitored repository workflow was changed. The new artifact path is optional; absent artifacts leave the existing static investigation path intact.
