@@ -175,6 +175,17 @@ class RepositoryWatcherTests(unittest.TestCase):
         failures = watch_repositories.extract_failed_test_nodeids(excerpts)
         self.assertEqual(failures[0]["nodeid"], "tests/test_engine.py::test_failure")
 
+    def test_failure_identity_survives_long_cleanup_and_preserves_excerpt_budget(self):
+        first = "FAILED tests/test_engine.py::test_first - AssertionError"
+        second = "FAILED tests/test_engine.py::test_second - AssertionError"
+        log = "\n".join([first, second] + ["cleanup: " + "x" * 240 for _ in range(40)]).encode()
+        excerpts = watch_repositories.extract_failed_log_excerpts(log, [{"name": "tests"}])
+        self.assertLessEqual(len(excerpts[0]["excerpt"]), watch_repositories.MAX_LOG_EXCERPT_CHARS)
+        self.assertIn(first, excerpts[0]["excerpt"])
+        self.assertIn(second, excerpts[0]["excerpt"])
+        self.assertEqual({item["nodeid"] for item in watch_repositories.extract_failed_test_nodeids(excerpts)},
+                         {"tests/test_engine.py::test_first", "tests/test_engine.py::test_second"})
+
     def test_extract_failed_log_excerpts_marks_oversized_plain_text_truncated(self):
         jobs = [{"name": "tests", "steps": [
             {"name": "Run tests", "conclusion": "failure"},
