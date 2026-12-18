@@ -52,12 +52,20 @@ def _context_matches(
     expected_run_id: int,
     expected_run_attempt: int | None,
 ) -> bool:
-    required = ("repository", "commit_sha", "run_id", "workspace")
+    required = ("repository", "commit_sha", "head_sha", "tested_commit_sha", "run_id", "workspace")
     if any(not isinstance(context.get(key), (str, int)) or not str(context[key]) for key in required):
         return False
     if str(context["repository"]).casefold() != expected_repository.casefold():
         return False
     if str(context["commit_sha"]).casefold() != expected_commit_sha.casefold():
+        return False
+    if str(context["head_sha"]).casefold() != expected_commit_sha.casefold():
+        return False
+    tested_sha = str(context["tested_commit_sha"])
+    if len(tested_sha) not in (40, 64) or any(char not in "0123456789abcdefABCDEF" for char in tested_sha):
+        return False
+    event_name = context.get("event")
+    if event_name not in {"pull_request", "pull_request_target"} and tested_sha.casefold() != expected_commit_sha.casefold():
         return False
     if str(context["run_id"]) != str(expected_run_id):
         return False
@@ -107,6 +115,7 @@ def parse_runtime_trace_archives(
     provenance_mismatch = False
     missing_context = False
     collected: dict[str, dict[str, Any]] = {}
+    tested_commit_shas: set[str] = set()
 
     for archive in archives:
         if not isinstance(archive, bytes) or len(archive) > MAX_RUNTIME_ARCHIVE_BYTES:
@@ -190,6 +199,8 @@ def parse_runtime_trace_archives(
                         continue
                     context = contexts[0]
                     workspace = context["workspace"]
+                    tested_sha = str(context["tested_commit_sha"])
+                    tested_commit_shas.add(tested_sha)
                     log_count += 1
 
                     starts = {
@@ -214,9 +225,14 @@ def parse_runtime_trace_archives(
                         record = collected.setdefault(test_id, {
                             "test_id": test_id,
                             "outcome": "failed",
+                            "tested_commit_sha": tested_sha,
+                            "base_sha": context.get("base_sha"),
                             "calls": [],
                             "jobs": set(),
                         })
+                        if record["tested_commit_sha"] != tested_sha:
+                            provenance_mismatch = True
+                            continue
                         job = context.get("job")
                         if isinstance(job, str) and job:
                             record["jobs"].add(job)
@@ -251,6 +267,7 @@ def parse_runtime_trace_archives(
 
     result["log_count"] = log_count
     result["event_count"] = min(event_count, MAX_RUNTIME_EVENTS)
+    result["tested_commit_shas"] = sorted(tested_commit_shas)
     if provenance_mismatch:
         result["status"] = "provenance_mismatch"
         return result
@@ -275,6 +292,8 @@ def parse_runtime_trace_archives(
         failed_tests.append({
             "test_id": test_id,
             "outcome": "failed",
+            "tested_commit_sha": record["tested_commit_sha"],
+            "base_sha": record["base_sha"],
             "call_count": len(calls),
             "calls": calls,
             "jobs": sorted(record["jobs"]),
