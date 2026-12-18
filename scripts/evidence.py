@@ -242,7 +242,12 @@ def build_incident_findings(
                 },
                 confidence_basis=(
                     "Tracer Tree artifact was attached to the exact GitHub Actions run; "
-                    "repository, commit, run attempt, schema, and failed pytest node ID matched."
+                    "repository, PR head SHA, run attempt, schema, and failed pytest node ID matched. "
+                    "The checked-out commit SHA is retained separately."
+                ),
+                commit_sha=(
+                    test.get("tested_commit_sha")
+                    if isinstance(test.get("tested_commit_sha"), str) else incident.get("head_sha")
                 ),
             )
 
