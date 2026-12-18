@@ -1,4 +1,11 @@
-"""Collect repository activity and emit deduplicated, evidence-linked events."""
+"""Collect repository activity and emit deduplicated, evidence-linked events.
+
+INTEGRATION_STATUS (2026-12-18): STATIC_CI_INVESTIGATION_ONLY.
+Failed-test handling calls code_intelligence.trace_test_to_source and stores
+static results in incident.test_source_traces. No Tracer Tree runtime-event
+adapter/importer was found in this inspected path. See
+ docs/tracer-tree-integration-status.md.
+"""
 from __future__ import annotations
 
 import argparse
