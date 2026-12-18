@@ -1154,10 +1154,13 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
                 full_name, token, run, failed_nodeids,
             )
         except GitHubAPIError as exc:
+            # Runtime artifacts are optional. Their unavailability must not
+            # block the existing static investigation or watcher checkpoint.
             incident["runtime_evidence"] = {
-                "status": "failed", "failed_tests": [],
+                "status": "unavailable",
+                "error": str(exc),
+                "failed_tests": [],
             }
-            incident["evidence_errors"].append(f"Tracer Tree runtime artifact: {exc}")
     except (GitHubAPIError, ValueError, TypeError) as exc:
         incident["jobs_status"] = "failed"
         incident["logs_status"] = "not_attempted"
