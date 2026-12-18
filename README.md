@@ -195,7 +195,7 @@ See [the Tracer Tree integration boundary record](docs/tracer-tree-integration-s
 
 ## Tracer Tree runtime evidence (opt-in)
 
-AI Issue Lab can consume test-scoped Tracer Tree runtime observations from GitHub Actions artifacts. This is separate from the existing static AST test-to-source analysis. The watcher validates artifact provenance against the exact repository, commit, workflow run/attempt and failed pytest node ID before adding observations to the evidence record. Runtime calls are not treated as proof of causation.
+AI Issue Lab can consume test-scoped Tracer Tree runtime observations from GitHub Actions artifacts. This is separate from the existing static AST test-to-source analysis. The watcher validates repository, PR head SHA, workflow run/attempt and failed pytest node ID, and separately records the exact tested commit SHA (which can be a PR merge commit) before adding observations to the evidence record. Runtime calls are not treated as proof of causation.
 
 - [Integration status and verified boundaries](docs/tracer-tree-integration-status.md)
 - [How monitored repositories can upload runtime artifacts](docs/tracer-tree-ci-instrumentation.md)
