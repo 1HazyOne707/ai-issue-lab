@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import json
+import ntpath
 import posixpath
 import stat
 import zipfile
@@ -27,22 +28,30 @@ ARTIFACT_NAME_PREFIX = "tracer-tree-runtime-"
 def _safe_relative_source_path(value: Any, workspace: Any) -> str | None:
     if not isinstance(value, str) or not isinstance(workspace, str):
         return None
-    if not value.startswith("/") or not workspace.startswith("/"):
-        return None
-    source = posixpath.normpath(value)
-    root = posixpath.normpath(workspace)
-    try:
-        if posixpath.commonpath((source, root)) != root:
+    if value.startswith("/") and workspace.startswith("/"):
+        source = posixpath.normpath(value)
+        root = posixpath.normpath(workspace)
+        try:
+            if posixpath.commonpath((source, root)) != root:
+                return None
+            relative = posixpath.relpath(source, root)
+        except ValueError:
             return None
-        relative = posixpath.relpath(source, root)
-    except ValueError:
-        return None
+    else:
+        source = ntpath.normpath(value)
+        root = ntpath.normpath(workspace)
+        try:
+            if ntpath.normcase(ntpath.commonpath((source, root))) != ntpath.normcase(root):
+                return None
+            relative = ntpath.relpath(source, root)
+        except ValueError:
+            return None
+        relative = relative.replace("\\\\", "/")
     if relative in {"", ".", ".."} or relative.startswith("../"):
         return None
-    if not relative.endswith(".py") or "\\" in relative:
+    if not relative.endswith(".py") or "\\\\" in relative:
         return None
     return relative
-
 
 def _context_matches(
     context: dict[str, Any],
@@ -99,6 +108,7 @@ def parse_runtime_trace_archives(
         "limitations": [
             "Function-call observations only; not statement or branch coverage.",
             "Execution correlation does not prove that an observed call caused the failure.",
+            "Long-lived background threads may be associated with the active pytest context rather than the originating test task.",
         ],
     }
     if not failed_test_ids:
