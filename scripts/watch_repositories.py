@@ -1840,6 +1840,16 @@ def render_markdown(report: dict[str, Any]) -> str:
                     for candidate in test_candidates.get("matches", []):
                         lines.append(f"  - `{candidate['source_file']}` → `{candidate['test_file']}` (filename convention only; not executed)")
                 lines.append(f"- Source context: {incident.get('source_context_status', 'not_attempted')}")
+                runtime_evidence = incident.get("runtime_evidence") or {}
+                runtime_status = runtime_evidence.get("status", "not_attempted")
+                lines.append("- Tracer Tree runtime evidence: " + str(runtime_status))
+                for runtime_test in runtime_evidence.get("failed_tests", []):
+                    runtime_calls = runtime_test.get("calls", [])
+                    runtime_count = runtime_test.get("call_count", len(runtime_calls))
+                    runtime_test_id = runtime_test.get("test_id")
+                    lines.append("- Runtime observations for " + str(runtime_test_id) + ": " + str(runtime_count) + " function calls (execution association only; not causal proof)")
+                    for runtime_call in runtime_calls[:15]:
+                        lines.append("  - " + str(runtime_call.get("file")) + ":" + str(runtime_call.get("line")) + " " + str(runtime_call.get("function")))
                 for trace in incident.get("test_source_traces", []):
                     lines.append(
                         f"- Test-to-source trace: `{trace.get('nodeid')}` → `{trace.get('implementation_path')}`; "
