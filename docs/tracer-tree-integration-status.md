@@ -1,6 +1,6 @@
 # Tracer Tree integration status
 
-**Status:** OPT-IN CONSUMER IMPLEMENTED ON AUDIT BRANCH; END-TO-END LIVE ARTIFACT VALIDATION PENDING  
+**Status:** OPT-IN CONSUMER IMPLEMENTED; FULL AI ISSUE LAB TEST SUITE PASSED; LIVE ARTIFACT VALIDATION PENDING  
 **AI Issue Lab branch:** `audit/tracer-tree-evidence-boundary`  
 **Integration base:** `integration/ai-issue-lab-current` at `64cf00ce8b67618d8c0ed386efe7f62c127a3e93`  
 **Recorded:** 2026-12-18
@@ -42,7 +42,7 @@ See [the CI instrumentation instructions](tracer-tree-ci-instrumentation.md).
 
 ## Not yet verified
 
-- AI Issue Lab's new CI workflow has not yet completed against this branch.
+- AI Issue Lab CI passed at head `2c5dc5e90ed6e776edfa377bd09c57ac08acccc4`: byte-compilation passed; full suite reported 257 passed and 5 subtests passed.
 - No real monitored repository workflow has been instrumented.
 - No live Tracer Tree artifact has been retrieved from a real failed CI run.
 - Tracer Tree PR #29 is not merged; a monitored repository should not adopt the producer until its code is approved.
