@@ -238,12 +238,13 @@ def build_incident_findings(
                     "calls_truncated": test.get("call_count", len(calls)) > len(calls),
                     "calls": calls[:250],
                     "jobs": test.get("jobs", []),
+                    "job_ids": test.get("job_ids", []),
                     "runtime_evidence_status": runtime.get("status"),
                 },
                 confidence_basis=(
                     "Tracer Tree artifact was attached to the exact GitHub Actions run; "
                     "repository, PR head SHA, run attempt, schema, and failed pytest node ID matched. "
-                    "The checked-out commit SHA is retained separately."
+                    "The failed job log independently corroborated its target checkout SHA and artifact upload ID."
                 ),
                 commit_sha=(
                     test.get("tested_commit_sha")
