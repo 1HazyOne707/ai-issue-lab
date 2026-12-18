@@ -296,6 +296,26 @@ def redact_context_excerpts(value: Any) -> Any:
     return value
 
 
+def _bounded_job_log_excerpt(lines: list[str]) -> str:
+    """Keep failed-test identities and nearby traceback context within the excerpt budget."""
+    failure_positions = []
+    for index, line in enumerate(lines):
+        normalized = re.sub(r"\x1b\[[0-9;]*m", "", line)
+        normalized = re.sub(r"^\d{4}-\d{2}-\d{2}T[0-9:.]+Z\s*", "", normalized)
+        if _PYTEST_FAILURE_NODEID.match(normalized) or _UNITTEST_FAILURE.match(normalized):
+            failure_positions.append(index)
+
+    if not failure_positions:
+        selected = lines[-80:]
+    else:
+        selected_indices = set(range(max(0, len(lines) - 30), len(lines)))
+        last_failure = failure_positions[-1]
+        selected_indices.update(range(max(0, last_failure - 35), min(len(lines), last_failure + 6)))
+        selected_indices.update(failure_positions[-20:])
+        selected = [lines[index] for index in sorted(selected_indices)]
+    return "\n".join(selected)[-MAX_LOG_EXCERPT_CHARS:]
+
+
 def extract_failed_log_excerpts(archive: bytes, failed_jobs: list[dict[str, Any]]) -> list[dict[str, str]]:
     """Extract bounded, redacted excerpts from GitHub's plain-text job logs.
 
@@ -325,7 +345,7 @@ def extract_failed_log_excerpts(archive: bytes, failed_jobs: list[dict[str, Any]
                 continue
             extracted_bytes += len(archive)
             lines = archive.decode("utf-8-sig", errors="replace").splitlines()
-            excerpt = "\n".join(lines[-80:])[-MAX_LOG_EXCERPT_CHARS:]
+            excerpt = _bounded_job_log_excerpt(lines)
             excerpts.append({
                 "job": redact_sensitive_text(job_name),
                 "step": redact_sensitive_text("; ".join(failed_steps) or "Job log"),
@@ -386,7 +406,7 @@ def extract_failed_log_excerpts(archive: bytes, failed_jobs: list[dict[str, Any]
                         except (KeyError, OSError, RuntimeError, NotImplementedError):
                             continue
                         lines = raw_content.decode("utf-8", errors="replace").splitlines()
-                        excerpt = "\n".join(lines[-80:])[-MAX_LOG_EXCERPT_CHARS:]
+                        excerpt = _bounded_job_log_excerpt(lines)
                         excerpts.append({
                             "job": redact_sensitive_text(job_name),
                             "step": redact_sensitive_text(step_name),

@@ -156,6 +156,25 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertNotIn(secret_token, excerpts[0]["excerpt"])
         self.assertIn("[REDACTED]", excerpts[0]["excerpt"])
 
+    def test_extract_failed_log_excerpts_preserves_pytest_failure_identity_outside_tail(self):
+        failure_line = (
+            "2026-12-13T00:00:00Z FAILED "
+            "tests/test_engine.py::test_failure - AssertionError: mismatch"
+        )
+        log = "\n".join(
+            [failure_line] + [f"post-failure log line {index}" for index in range(100)]
+        ).encode("utf-8")
+        jobs = [{"name": "tests", "steps": [
+            {"name": "Run tests", "conclusion": "failure"},
+        ]}]
+
+        excerpts = watch_repositories.extract_failed_log_excerpts(log, jobs)
+
+        self.assertIn(failure_line, excerpts[0]["excerpt"])
+        self.assertIn("post-failure log line 99", excerpts[0]["excerpt"])
+        failures = watch_repositories.extract_failed_test_nodeids(excerpts)
+        self.assertEqual(failures[0]["nodeid"], "tests/test_engine.py::test_failure")
+
     def test_extract_failed_log_excerpts_marks_oversized_plain_text_truncated(self):
         jobs = [{"name": "tests", "steps": [
             {"name": "Run tests", "conclusion": "failure"},

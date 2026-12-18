@@ -58,7 +58,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: 1HazyOne707/tracer-tree
-          ref: 30be8f65e851f81e52b6c4e2a8dbc6a6299c76b6
+          ref: 9d85cff4630096c3bfaac6ae6b72e855a319d44b
           path: .tracer-tree
           persist-credentials: false
 
