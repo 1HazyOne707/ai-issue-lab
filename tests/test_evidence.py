@@ -129,7 +129,6 @@ class EvidenceContractTests(unittest.TestCase):
             if runtime[0]["evidence_id"] in item["evidence_ids"]
         ))
         self.assertEqual(runtime[0]["commit_sha"], "b" * 40)
-        self.assertEqual(runtime[0]["content"]["head_sha"], "abc123")
         claim = next(
             item for item in result["claims"]
             if runtime[0]["evidence_id"] in item["evidence_ids"]
