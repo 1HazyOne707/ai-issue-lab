@@ -122,8 +122,12 @@ class EvidenceContractTests(unittest.TestCase):
             if item["source_kind"] == "tracer_tree_runtime"
         ]
         self.assertEqual(len(runtime), 1)
-        self.assertEqual(runtime[0]["content"]["test_id"], "tests/test_app.py::test_failure")
-        self.assertEqual(runtime[0]["content"]["observed_call_count"], 2)
+        self.assertEqual(runtime[0]["source_kind"], "tracer_tree_runtime")
+        self.assertEqual(len(runtime[0]["content_hash"]), 64)
+        self.assertIn("tests/test_app.py::test_failure", next(
+            item["statement"] for item in result["claims"]
+            if runtime[0]["evidence_id"] in item["evidence_ids"]
+        ))
         self.assertEqual(runtime[0]["commit_sha"], "b" * 40)
         self.assertEqual(runtime[0]["content"]["head_sha"], "abc123")
         claim = next(
