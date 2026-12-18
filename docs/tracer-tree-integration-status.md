@@ -15,7 +15,7 @@ At the integration base, AI Issue Lab had static AST-based test-to-source tracin
 |---|---|---|
 | `scripts/code_intelligence.py` | Static test-to-source AST/call analysis. | Still reports `execution: not_executed`; it is not runtime tracing. |
 | `scripts/watch_repositories.py` | Retrieves Tracer Tree artifacts attached to the exact failed Actions run and links them to failed pytest node IDs. | Requires exact run/commit identity and failed test matching; no artifact means no runtime evidence. |
-| `scripts/runtime_evidence.py` | Parses bounded JSONL artifacts and validates schema, repository, commit, run/attempt, test start/end/outcome and repository-relative source paths. | Does not execute artifact contents; rejects mismatched or incomplete provenance. |
+| `scripts/runtime_evidence.py` | Parses bounded JSONL artifacts and validates schema, repository, PR head SHA, run/attempt, test start/end/outcome and repository-relative source paths; retains the actual tested commit SHA separately. | Does not execute artifact contents; rejects mismatched or incomplete provenance. |
 | `scripts/evidence.py` | Adds verified Tracer Tree function-call records as source-linked observations. | Claim text and provenance basis explicitly say execution association is not causation. |
 | `scripts/attribution.py` | Ranks commits by changed-file/symbol/line overlap. | Still static correlation; runtime calls do not automatically become causal attribution. |
 | `tests/test_failure_tracing.py` | Tests existing static failed-test extraction and AST tracing. | Does not test runtime tracing. |
@@ -34,7 +34,7 @@ Tracer Tree's opt-in pytest plugin is in draft [PR #29](https://github.com/1Hazy
 1. A monitored repository opts in by running pytest with `tracer_pytest_plugin`.
 2. The job uploads a `tracer-tree-runtime-*` artifact even when pytest fails.
 3. AI Issue Lab retrieves artifacts attached to that same workflow run.
-4. It verifies repository, commit SHA, run ID, run attempt, schema version and exact failed pytest node ID.
+4. It verifies repository, PR head SHA, run ID, run attempt, schema version and exact failed pytest node ID; the tested commit SHA is retained separately because pull-request runs may execute a merge commit.
 5. It converts only in-workspace function-call paths to repository-relative observations.
 6. The existing evidence builder stores those observations separately from static AST traces and regression-candidate ranking.
 
