@@ -14,7 +14,7 @@ import zipfile
 from typing import Any
 
 
-RUNTIME_SCHEMA_VERSION = "1.0"
+RUNTIME_SCHEMA_VERSION = "1.1"
 MAX_RUNTIME_ARCHIVE_BYTES = 25 * 1024 * 1024
 MAX_RUNTIME_LOG_BYTES = 2 * 1024 * 1024
 MAX_RUNTIME_TOTAL_EXTRACTED_BYTES = 12 * 1024 * 1024
@@ -61,6 +61,8 @@ def _context_matches(
     expected_commit_sha: str,
     expected_run_id: int,
     expected_run_attempt: int | None,
+    expected_tested_commit_sha: str,
+    expected_event: str,
 ) -> bool:
     required = ("repository", "commit_sha", "head_sha", "tested_commit_sha", "run_id", "workspace")
     if any(not isinstance(context.get(key), (str, int)) or not str(context[key]) for key in required):
@@ -74,12 +76,13 @@ def _context_matches(
     tested_sha = str(context["tested_commit_sha"])
     if len(tested_sha) not in (40, 64) or any(char not in "0123456789abcdefABCDEF" for char in tested_sha):
         return False
-    event_name = context.get("event")
-    if event_name not in {"pull_request", "pull_request_target"} and tested_sha.casefold() != expected_commit_sha.casefold():
+    if tested_sha.casefold() != expected_tested_commit_sha.casefold():
+        return False
+    if context.get("event") != expected_event:
         return False
     if str(context["run_id"]) != str(expected_run_id):
         return False
-    if expected_run_attempt is not None and str(context.get("run_attempt")) != str(expected_run_attempt):
+    if expected_run_attempt is None or str(context.get("run_attempt")) != str(expected_run_attempt):
         return False
     workspace = context.get("workspace")
     return isinstance(workspace, str) and (posixpath.isabs(workspace) or ntpath.isabs(workspace))
@@ -93,6 +96,8 @@ def parse_runtime_trace_archives(
     expected_run_id: int,
     expected_run_attempt: int | None,
     failed_test_ids: set[str],
+    expected_event: str,
+    archive_provenance: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Parse only test-scoped runtime events whose CI provenance matches the incident."""
     result: dict[str, Any] = {
@@ -109,7 +114,8 @@ def parse_runtime_trace_archives(
         "limitations": [
             "Function-call observations only; not statement or branch coverage.",
             "Execution correlation does not prove that an observed call caused the failure.",
-            "Long-lived background threads may be associated with the active pytest context rather than the originating test task.",
+            "Work outside a valid originating test context is unassigned; not every worker task is observable.",
+            "Checkout and artifact-upload records from the failed job corroborate the trace; they do not prove causation or detect arbitrary later checkout changes.",
         ],
     }
     if not failed_test_ids:
@@ -118,6 +124,11 @@ def parse_runtime_trace_archives(
     if not archives:
         return result
 
+    if expected_run_attempt is None or not expected_event or len(archive_provenance) != len(archives):
+        result["status"] = "unverified_checkout"
+        return result
+
+    excluded_instrumentation_calls = 0
     extracted_total = 0
     entry_count = 0
     event_count = 0
@@ -128,7 +139,21 @@ def parse_runtime_trace_archives(
     collected: dict[str, dict[str, Any]] = {}
     tested_commit_shas: set[str] = set()
 
-    for archive in archives:
+    seen_artifacts: set[int] = set()
+    for archive, provenance in zip(archives, archive_provenance):
+        artifact_id = provenance.get("artifact_id")
+        job_id = provenance.get("job_id")
+        checkout_sha = provenance.get("tested_commit_sha")
+        job_test_ids = provenance.get("failed_test_ids")
+        if (not isinstance(artifact_id, int) or isinstance(artifact_id, bool)
+                or artifact_id in seen_artifacts
+                or not isinstance(job_id, int) or isinstance(job_id, bool)
+                or not isinstance(checkout_sha, str)
+                or not isinstance(job_test_ids, set)):
+            result["status"] = "unverified_checkout"
+            return result
+        seen_artifacts.add(artifact_id)
+        eligible_tests = failed_test_ids & job_test_ids
         if not isinstance(archive, bytes) or len(archive) > MAX_RUNTIME_ARCHIVE_BYTES:
             parse_incomplete = True
             continue
@@ -142,7 +167,7 @@ def parse_runtime_trace_archives(
                 if entry_count > MAX_RUNTIME_ARCHIVE_ENTRIES:
                     parse_incomplete = True
                     break
-                for info in entries:
+                for log_index, info in enumerate(entries):
                     if not info.filename.endswith(".jsonl"):
                         continue
                     if info.filename.startswith("/") or ".." in info.filename.split("/"):
@@ -199,12 +224,14 @@ def parse_runtime_trace_archives(
                     if not contexts:
                         missing_context = True
                         continue
-                    if any(not _context_matches(
+                    if len(contexts) != 1 or any(not _context_matches(
                         context,
                         expected_repository=expected_repository,
                         expected_commit_sha=expected_commit_sha,
                         expected_run_id=expected_run_id,
                         expected_run_attempt=expected_run_attempt,
+                        expected_tested_commit_sha=checkout_sha,
+                        expected_event=expected_event,
                     ) for context in contexts):
                         provenance_mismatch = True
                         continue
@@ -214,68 +241,106 @@ def parse_runtime_trace_archives(
                     tested_commit_shas.add(tested_sha)
                     log_count += 1
 
-                    starts = {
-                        event.get("payload", {}).get("test_id")
-                        for event in events
-                        if event.get("type") == "pytest_test_start"
-                        and isinstance(event.get("payload"), dict)
-                    }
-                    ends: dict[str, str] = {}
+                    # Namespaced IDs cannot collide across two artifacts or PID logs.
+                    trace_id = f"{artifact_id}:{log_index}"
+                    active: dict[str, list[dict[str, Any]]] = {}
+                    seen_call_ids: set[int] = set()
                     for event in events:
+                        event_type = event.get("type")
+                        if event_type not in ("pytest_test_start", "pytest_test_end", "call"):
+                            continue
                         payload = event.get("payload")
-                        if event.get("type") != "pytest_test_end" or not isinstance(payload, dict):
+                        if not isinstance(payload, dict):
+                            parse_incomplete = True
                             continue
                         test_id = payload.get("test_id")
-                        outcome = payload.get("outcome")
-                        if isinstance(test_id, str) and isinstance(outcome, str):
-                            ends[test_id] = outcome
-
-                    for test_id in failed_test_ids:
-                        if test_id not in starts or ends.get(test_id) != "failed":
+                        if event_type == "call" and test_id is None:
                             continue
-                        record = collected.setdefault(test_id, {
-                            "test_id": test_id,
-                            "outcome": "failed",
-                            "tested_commit_sha": tested_sha,
-                            "base_sha": context.get("base_sha"),
-                            "calls": [],
-                            "jobs": set(),
-                        })
-                        if record["tested_commit_sha"] != tested_sha:
-                            provenance_mismatch = True
+                        if not isinstance(test_id, str) or not test_id:
+                            parse_incomplete = True
                             continue
-                        job = context.get("job")
-                        if isinstance(job, str) and job:
-                            record["jobs"].add(job)
-                        for event in events:
-                            payload = event.get("payload")
-                            if event.get("type") != "call" or not isinstance(payload, dict):
-                                continue
-                            if payload.get("test_id") != test_id:
-                                continue
-                            relative_path = _safe_relative_source_path(payload.get("file"), workspace)
-                            line_number = payload.get("line")
-                            function = payload.get("function")
-                            if (relative_path is None or not isinstance(line_number, int)
-                                    or isinstance(line_number, bool) or line_number < 1
-                                    or not isinstance(function, str) or not function or len(function) > 512):
-                                continue
-                            calls = record["calls"]
-                            if len(calls) >= MAX_RUNTIME_CALLS_PER_TEST:
+                        if event_type == "pytest_test_start":
+                            if test_id in active:
                                 parse_incomplete = True
-                                break
-                            calls.append({
-                                "file": relative_path,
-                                "line": line_number,
-                                "function": function,
-                                "call_id": payload.get("call_id") if isinstance(payload.get("call_id"), int) else None,
-                                "parent_call_id": payload.get("parent_call_id") if isinstance(payload.get("parent_call_id"), int) else None,
-                                "depth": payload.get("depth") if isinstance(payload.get("depth"), int) else None,
-                                "thread_id": payload.get("thread_id") if isinstance(payload.get("thread_id"), int) else None,
+                            active[test_id] = []
+                            continue
+                        if event_type == "pytest_test_end":
+                            outcome = payload.get("outcome")
+                            if outcome not in ("failed", "passed", "skipped", "incomplete"):
+                                parse_incomplete = True
+                                continue
+                            calls = active.pop(test_id, None)
+                            if calls is None:
+                                parse_incomplete = True
+                                continue
+                            if outcome != "failed" or test_id not in eligible_tests:
+                                continue
+                            record = collected.setdefault(test_id, {
+                                "test_id": test_id, "outcome": "failed",
+                                "tested_commit_sha": tested_sha, "base_sha": context.get("base_sha"),
+                                "calls": [], "jobs": set(), "job_ids": set(),
                             })
-        except (OSError, zipfile.BadZipFile, RuntimeError):
+                            if record["tested_commit_sha"] != tested_sha:
+                                provenance_mismatch = True
+                                continue
+                            job = context.get("job")
+                            if isinstance(job, str) and job:
+                                record["jobs"].add(job)
+                            record["job_ids"].add(job_id)
+                            if len(record["calls"]) + len(calls) > MAX_RUNTIME_CALLS_PER_TEST:
+                                parse_incomplete = True
+                                continue
+                            record["calls"].extend(calls)
+                            continue
+                        # Only calls between the matching start and end belong to this execution.
+                        if test_id not in active or test_id not in eligible_tests:
+                            continue
+                        relative_path = _safe_relative_source_path(payload.get("file"), workspace)
+                        line_number = payload.get("line")
+                        function = payload.get("function")
+                        if relative_path is None:
+                            continue
+                        if ".tracer-tree" in relative_path.split("/") or (
+                            relative_path.split("/")[-1] == "tracer_pytest_plugin.py"
+                            and isinstance(function, str) and function.startswith("tracer_pytest_plugin.")
+                        ):
+                            excluded_instrumentation_calls += 1
+                            continue
+                        call_id = payload.get("call_id")
+                        parent_id = payload.get("parent_call_id")
+                        if (not isinstance(line_number, int) or isinstance(line_number, bool) or line_number < 1
+                                or not isinstance(function, str) or not function or len(function) > 512
+                                or not isinstance(call_id, int) or isinstance(call_id, bool) or call_id < 1
+                                or call_id in seen_call_ids
+                                or (parent_id is not None and (not isinstance(parent_id, int)
+                                    or isinstance(parent_id, bool) or parent_id < 1))):
+                            parse_incomplete = True
+                            continue
+                        seen_call_ids.add(call_id)
+                        calls = active[test_id]
+                        if len(calls) >= MAX_RUNTIME_CALLS_PER_TEST:
+                            parse_incomplete = True
+                            continue
+                        calls.append({
+                            "file": relative_path,
+                            "line": line_number,
+                            "function": function,
+                            "trace_id": trace_id,
+                            "artifact_id": artifact_id,
+                            "job_id": job_id,
+                            "call_id": call_id,
+                            "parent_call_id": parent_id,
+                            "call_ref": f"{trace_id}:{call_id}",
+                            "parent_call_ref": f"{trace_id}:{parent_id}" if parent_id is not None else None,
+                            "depth": payload.get("depth") if isinstance(payload.get("depth"), int) else None,
+                            "thread_id": payload.get("thread_id") if isinstance(payload.get("thread_id"), int) else None,
+                        })
+                    if active:
+                        parse_incomplete = True
+        except (OSError, zipfile.BadZipFile, RuntimeError, ValueError, TypeError, NotImplementedError):
             parse_incomplete = True
 
+    result["excluded_instrumentation_calls"] = excluded_instrumentation_calls
     result["log_count"] = log_count
     result["event_count"] = min(event_count, MAX_RUNTIME_EVENTS)
     result["tested_commit_shas"] = sorted(tested_commit_shas)
@@ -308,6 +373,7 @@ def parse_runtime_trace_archives(
             "call_count": len(calls),
             "calls": calls,
             "jobs": sorted(record["jobs"]),
+            "job_ids": sorted(record["job_ids"]),
         })
     result["failed_tests"] = failed_tests
     result["status"] = "verified" if failed_tests else "verified_no_call_events"
