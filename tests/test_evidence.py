@@ -1,3 +1,5 @@
+"""INTEGRATION_STATUS: structured runtime evidence promotion tests."""
+
 import unittest
 from datetime import datetime, timedelta, timezone
 
