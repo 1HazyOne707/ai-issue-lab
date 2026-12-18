@@ -23,7 +23,7 @@ on:
         type: string
 
 concurrency:
-  group: repository-watcher
+  group: ${{ github.event_name == 'push' && 'repository-watcher-e2e' || 'repository-watcher' }}
   cancel-in-progress: false
 
 permissions:
@@ -51,7 +51,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if git ls-remote --exit-code --heads origin watcher-state >/dev/null 2>&1; then
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            printf '%s' '{"schema_version":"1.0","repositories":{}}' > "$RUNNER_TEMP/watcher-state.json"
+          elif git ls-remote --exit-code --heads origin watcher-state >/dev/null 2>&1; then
             git fetch origin watcher-state
             git show FETCH_HEAD:watcher-state.json > "$RUNNER_TEMP/watcher-state.json"
           else
@@ -62,7 +64,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.WATCHER_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
           OWNER: ${{ github.event.inputs.owner || '1HazyOne707' }}
-          LOOKBACK_HOURS: ${{ github.event.inputs.lookback_hours || '24' }}
+          LOOKBACK_HOURS: ${{ github.event_name == 'push' && '1' || github.event.inputs.lookback_hours || '24' }}
           SELECTED_REPOSITORIES: ${{ github.event_name == 'push' && '1HazyOne707/ai-issue-lab' || github.event.inputs.repositories || vars.WATCHED_REPOSITORIES || '' }}
         run: python -m scripts.watch_repositories --owner "$OWNER" --lookback-hours "$LOOKBACK_HOURS" --state-file "$RUNNER_TEMP/watcher-state.json" --output-dir watcher-report ${SELECTED_REPOSITORIES:+--repositories "$SELECTED_REPOSITORIES"}
 
