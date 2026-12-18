@@ -1,3 +1,5 @@
+"""INTEGRATION_STATUS: runtime artifact parser and fetch-boundary tests."""
+
 import io
 import json
 import zipfile
