@@ -257,6 +257,9 @@ def parse_runtime_trace_archives(
     if missing_context and log_count == 0:
         result["status"] = "missing_run_context"
         return result
+    if missing_context:
+        result["status"] = "partial"
+        return result
     if parse_incomplete:
         result["status"] = "partial"
         return result
