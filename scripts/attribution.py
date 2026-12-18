@@ -1,4 +1,10 @@
-"""Conservative, deterministic CI regression candidate ranking."""
+"""Conservative, deterministic CI regression candidate ranking.
+
+INTEGRATION_STATUS (2026-12-18): STATIC_OVERLAP_CORRELATION.
+Ranks commit candidates using changed-file/symbol/line overlap; it is not
+runtime tracing and does not establish causation. See
+ docs/tracer-tree-integration-status.md.
+"""
 from __future__ import annotations
 
 from typing import Any
