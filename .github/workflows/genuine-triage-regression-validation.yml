@@ -1,0 +1,141 @@
+name: Genuine triage regression pinned producer
+
+on:
+  push:
+    branches:
+      - 'validation/genuine-triage-regression-pinned-producer'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  failed_snapshot:
+    name: Original failing triage behavior with tracing
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out historical failing source plus validation workflow
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pytest
+      - name: Execute unchanged historically failing tests with tracing
+        env:
+          PYTHONPATH: ${{ github.workspace }}/.tracer-tree:${{ github.workspace }}
+          TRACER_TREE_LOG_DIR: ${{ runner.temp }}/tracer-tree-logs
+          TRACER_TREE_PROJECT: ${{ github.repository }}
+          TRACER_DISABLE_SUBPROCESS_INJECTION: '1'
+        run: >-
+          python -m pytest -q -p tracer_pytest_plugin
+          tests/test_build_triage.py::BuildTriageTests::test_issue_closing_reference_is_preserved_but_not_resolved
+          tests/test_build_triage.py::BuildTriageTests::test_unresolved_linked_issue_error_is_not_treated_as_closed
+      - name: Upload original failure trace
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tracer-tree-runtime-${{ github.run_id }}-failed-snapshot
+          path: ${{ runner.temp }}/tracer-tree-logs/*.jsonl
+          retention-days: 7
+          if-no-files-found: error
+  fixed_snapshot:
+    name: Historically repaired triage behavior
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a8815f8dfd7680abf259b0288893916e36ae79c4
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run the actual fixed triage tests
+        run: python -m unittest discover -s tests -p test_build_triage.py -v
+  investigate:
+    name: Investigate original GitHub failure and instrumented replay
+    needs: [failed_snapshot, fixed_snapshot]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out corrected AI Issue Lab consumer
+        uses: actions/checkout@v4
+        with:
+          ref: 9d72e4be6373ab14d0e8f224d00c28bf07036c5c
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Inspect exact Actions runs using AI Issue Lab
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPLAY_RUN: ${{ github.run_id }}
+        run: |
+          mkdir -p validation-report
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from scripts.watch_repositories import request_json, build_ci_incident
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          for label, run_id in [("replay", int(os.environ["REPLAY_RUN"]))]:
+              run = request_json(f"/repos/{repo}/actions/runs/{run_id}", token)
+              incident = build_ci_incident(repo, token, run)
+              Path(f"validation-report/{label}.json").write_text(json.dumps(incident, indent=2), encoding="utf-8")
+              runtime = incident.get("runtime_evidence") or {}
+              candidates = incident.get("regression_attribution") or incident.get("regression_candidates") or {}
+              print(json.dumps({"label": label, "run": run_id, "head": incident.get("head_sha"),
+                  "logs": incident.get("logs_status"), "source": incident.get("source_context_status"),
+                  "runtime_status": runtime.get("status"), "runtime_calls": [(x["test_id"], x["call_count"]) for x in runtime.get("failed_tests", [])],
+                  "candidates": candidates, "errors": incident.get("evidence_errors", [])}, default=str))
+          PY
+      - name: Upload both investigation reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: genuine-regression-investigation-${{ github.run_id }}
+          path: validation-report/*.json
+          retention-days: 7
+          if-no-files-found: error
+  original_investigation:
+    name: Investigate original historical CI run directly
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9d72e4be6373ab14d0e8f224d00c28bf07036c5c
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run the corrected incident investigator
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p validation-report
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from scripts.watch_repositories import request_json, build_ci_incident
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          run = request_json(f"/repos/{repo}/actions/runs/48684049196", token)
+          incident = build_ci_incident(repo, token, run)
+          Path("validation-report/original.json").write_text(json.dumps(incident, indent=2), encoding="utf-8")
+          print(json.dumps({"run": incident.get("run_id"), "head": incident.get("head_sha"),
+              "logs": incident.get("logs_status"), "source": incident.get("source_context_status"),
+              "regression": incident.get("regression_attribution"), "errors": incident.get("evidence_errors")}, default=str))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: original-regression-investigation-${{ github.run_id }}
+          path: validation-report/original.json
+          retention-days: 7
+          if-no-files-found: error
