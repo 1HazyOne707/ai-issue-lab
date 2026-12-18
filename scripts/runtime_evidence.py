@@ -46,12 +46,13 @@ def _safe_relative_source_path(value: Any, workspace: Any) -> str | None:
             relative = ntpath.relpath(source, root)
         except ValueError:
             return None
-        relative = relative.replace("\\\\", "/")
+        relative = relative.replace(chr(92), "/")
     if relative in {"", ".", ".."} or relative.startswith("../"):
         return None
-    if not relative.endswith(".py") or "\\\\" in relative:
+    if not relative.endswith(".py") or chr(92) in relative:
         return None
     return relative
+
 
 def _context_matches(
     context: dict[str, Any],
