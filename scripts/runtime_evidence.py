@@ -82,7 +82,7 @@ def _context_matches(
     if expected_run_attempt is not None and str(context.get("run_attempt")) != str(expected_run_attempt):
         return False
     workspace = context.get("workspace")
-    return isinstance(workspace, str) and workspace.startswith("/")
+    return isinstance(workspace, str) and (posixpath.isabs(workspace) or ntpath.isabs(workspace))
 
 
 def parse_runtime_trace_archives(
