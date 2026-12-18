@@ -1848,6 +1848,8 @@ def render_markdown(report: dict[str, Any]) -> str:
                     runtime_count = runtime_test.get("call_count", len(runtime_calls))
                     runtime_test_id = runtime_test.get("test_id")
                     lines.append("- Runtime observations for " + str(runtime_test_id) + ": " + str(runtime_count) + " function calls (execution association only; not causal proof)")
+                    if runtime_test.get("tested_commit_sha"):
+                        lines.append("  - Tested commit: " + str(runtime_test.get("tested_commit_sha")))
                     for runtime_call in runtime_calls[:15]:
                         lines.append("  - " + str(runtime_call.get("file")) + ":" + str(runtime_call.get("line")) + " " + str(runtime_call.get("function")))
                 for trace in incident.get("test_source_traces", []):
