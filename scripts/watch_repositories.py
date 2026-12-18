@@ -1101,6 +1101,7 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
         "head_sha": run.get("head_sha"), "created_at": run.get("created_at"),
         "run_url": run.get("html_url"), "failed_jobs": [], "log_excerpts": [],
         "previous_successful_run": None, "evidence_errors": [],
+        "runtime_evidence": {"status": "not_attempted", "failed_tests": []},
     }
     try:
         jobs = fetch_workflow_jobs(full_name, int(run_id), token)
@@ -1134,6 +1135,19 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
         incident["logs_status"] = "retrieved" if available_logs and not truncated_logs and not logs_failed else (
             "partial" if available_logs else "truncated" if truncated_logs else "unavailable"
         )
+        failed_nodeids = {
+            item["nodeid"] for item in extract_failed_test_nodeids(incident["log_excerpts"])
+            if isinstance(item.get("nodeid"), str)
+        }
+        try:
+            incident["runtime_evidence"] = fetch_tracer_tree_runtime_evidence(
+                full_name, token, run, failed_nodeids,
+            )
+        except GitHubAPIError as exc:
+            incident["runtime_evidence"] = {
+                "status": "failed", "failed_tests": [],
+            }
+            incident["evidence_errors"].append(f"Tracer Tree runtime artifact: {exc}")
     except (GitHubAPIError, ValueError, TypeError) as exc:
         incident["jobs_status"] = "failed"
         incident["logs_status"] = "not_attempted"
