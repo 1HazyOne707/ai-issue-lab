@@ -122,8 +122,9 @@ def test_accepts_matching_ci_provenance_and_only_safe_failed_test_calls():
 
 def test_normalizes_windows_workspace_source_paths():
     events = _valid_events()
-    events[0]["payload"]["workspace"] = r"C:\\a\\project\\project"
-    events[2]["payload"]["file"] = r"C:\\a\\project\\project\\src\\engine.py"
+    workspace = "C:" + chr(92) + "a" + chr(92) + "project" + chr(92) + "project"
+    events[0]["payload"]["workspace"] = workspace
+    events[2]["payload"]["file"] = workspace + chr(92) + "src" + chr(92) + "engine.py"
 
     result = _parse(_archive(events))
 
