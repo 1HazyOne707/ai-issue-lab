@@ -130,6 +130,26 @@ def test_rejects_artifact_with_wrong_commit_provenance():
     assert result["failed_tests"] == []
 
 
+def test_rejects_non_pull_request_artifact_when_tested_commit_differs_from_run_head():
+    events = _valid_events()
+    events[0]["payload"]["event"] = "push"
+
+    result = _parse(_archive(events))
+
+    assert result["status"] == "provenance_mismatch"
+    assert result["failed_tests"] == []
+
+
+def test_rejects_wrong_run_attempt():
+    events = _valid_events()
+    events[0]["payload"]["run_attempt"] = str(RUN_ATTEMPT + 1)
+
+    result = _parse(_archive(events))
+
+    assert result["status"] == "provenance_mismatch"
+    assert result["failed_tests"] == []
+
+
 def test_does_not_accept_trace_without_ci_run_context():
     events = [event for event in _valid_events() if event["type"] != "ci_run_context"]
 
