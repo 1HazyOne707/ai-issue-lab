@@ -205,5 +205,35 @@ def build_incident_findings(
                  "commit_sha": incident.get("head_sha"), "excerpt": context.get("excerpt")},
             )
 
+    runtime = incident.get("runtime_evidence") or {}
+    if runtime.get("status") == "verified":
+        for test in runtime.get("failed_tests", []):
+            if not isinstance(test, dict) or test.get("outcome") != "failed":
+                continue
+            calls = test.get("calls", [])
+            if not isinstance(calls, list) or not calls:
+                continue
+            test_id = test.get("test_id")
+            if not isinstance(test_id, str) or not test_id:
+                continue
+            add_observation(
+                f"Tracer Tree recorded {len(calls)} function-call observations while failed test {test_id} was executing; this does not establish causation.",
+                "tracer_tree_runtime",
+                run_url or "",
+                {
+                    "run_id": incident.get("run_id"),
+                    "repository": repository,
+                    "commit_sha": incident.get("head_sha"),
+                    "test_id": test_id,
+                    "test_outcome": "failed",
+                    "observed_call_count": test.get("call_count", len(calls)),
+                    "recorded_call_count": len(calls),
+                    "calls_truncated": test.get("call_count", len(calls)) > len(calls),
+                    "calls": calls[:250],
+                    "jobs": test.get("jobs", []),
+                    "runtime_evidence_status": runtime.get("status"),
+                },
+            )
+
     assessed_claims = [assess_claim(claim, evidence, now=collected_at) for claim in claims]
     return {"evidence": evidence, "claims": assessed_claims}
