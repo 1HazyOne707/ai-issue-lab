@@ -194,15 +194,24 @@ def fetch_tracer_tree_runtime_evidence(
     if not failed_test_ids:
         return {"status": "no_failed_test_ids", "failed_tests": []}
 
-    payload = request_json(
-        f"/repos/{full_name}/actions/runs/{run_id}/artifacts", token,
-        {"per_page": 100, "page": 1},
-    )
-    if not isinstance(payload, dict) or not isinstance(payload.get("artifacts"), list):
-        raise GitHubAPIError("workflow runtime artifact response is missing artifacts array")
+    all_artifacts: list[dict[str, Any]] = []
+    listing_incomplete = False
+    for page in range(1, 11):
+        payload = request_json(
+            f"/repos/{full_name}/actions/runs/{run_id}/artifacts", token,
+            {"per_page": 100, "page": page},
+        )
+        if not isinstance(payload, dict) or not isinstance(payload.get("artifacts"), list):
+            raise GitHubAPIError("workflow runtime artifact response is missing artifacts array")
+        page_artifacts = [item for item in payload["artifacts"] if isinstance(item, dict)]
+        all_artifacts.extend(page_artifacts)
+        if len(page_artifacts) < 100:
+            break
+        if page == 10:
+            listing_incomplete = True
 
     matching = []
-    for artifact in payload["artifacts"]:
+    for artifact in all_artifacts:
         if not isinstance(artifact, dict):
             continue
         name = artifact.get("name")
@@ -229,7 +238,7 @@ def fetch_tracer_tree_runtime_evidence(
     archives: list[bytes] = []
     artifact_names: list[str] = []
     total_downloaded = 0
-    incomplete = len(matching) > 20
+    incomplete = listing_incomplete or len(matching) > 20
     for artifact in matching[:20]:
         size = artifact.get("size_in_bytes")
         if isinstance(size, int) and size > MAX_LOG_ARCHIVE_BYTES:
