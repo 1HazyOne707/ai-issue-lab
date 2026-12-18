@@ -1,4 +1,10 @@
-"""Structured provenance and conservative claim assessment for engineering findings."""
+"""Structured provenance and conservative claim assessment for engineering findings.
+
+INTEGRATION_STATUS (2026-12-18): SOURCE_OBSERVATIONS_ONLY.
+build_incident_findings currently promotes workflow/job/source-context records;
+it does not consume incident.test_source_traces or Tracer Tree runtime events.
+See docs/tracer-tree-integration-status.md.
+"""
 from __future__ import annotations
 
 import hashlib
