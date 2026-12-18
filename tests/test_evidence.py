@@ -105,6 +105,8 @@ class EvidenceContractTests(unittest.TestCase):
                 "failed_tests": [{
                     "test_id": "tests/test_app.py::test_failure",
                     "outcome": "failed",
+                    "tested_commit_sha": "b" * 40,
+                    "base_sha": "c" * 40,
                     "call_count": 2,
                     "calls": [
                         {"file": "src/app.py", "line": 10, "function": "app.run"},
@@ -122,6 +124,8 @@ class EvidenceContractTests(unittest.TestCase):
         self.assertEqual(len(runtime), 1)
         self.assertEqual(runtime[0]["content"]["test_id"], "tests/test_app.py::test_failure")
         self.assertEqual(runtime[0]["content"]["observed_call_count"], 2)
+        self.assertEqual(runtime[0]["commit_sha"], "b" * 40)
+        self.assertEqual(runtime[0]["content"]["head_sha"], "abc123")
         claim = next(
             item for item in result["claims"]
             if runtime[0]["evidence_id"] in item["evidence_ids"]
