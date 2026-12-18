@@ -1,8 +1,9 @@
 """Structured provenance and conservative claim assessment for engineering findings.
 
-INTEGRATION_STATUS (2026-12-18): SOURCE_OBSERVATIONS_ONLY.
-build_incident_findings currently promotes workflow/job/source-context records;
-it does not consume incident.test_source_traces or Tracer Tree runtime events.
+INTEGRATION_STATUS (2026-12-18): SOURCE_OBSERVATIONS_PLUS_VERIFIED_RUNTIME_CALLS.
+Tracer Tree observations are promoted only after repository, commit, Actions
+run/attempt and failed-test identity are verified. Claims describe observed
+execution and explicitly do not assert causation.
 See docs/tracer-tree-integration-status.md.
 """
 from __future__ import annotations
