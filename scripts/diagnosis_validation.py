@@ -50,6 +50,13 @@ def validate_diagnosis(diagnosis: dict[str, Any], repair: dict[str, Any] | None)
     if any(not repair.get(key) for key in required) or repair.get("failing_sha") == repair.get("repaired_sha"):
         base["reason"] = "repair_provenance_incomplete"
         return base
+    failed_sha = diagnosis.get("failed_sha")
+    if not isinstance(failed_sha, str) or not failed_sha.strip():
+        base["reason"] = "frozen_failure_identity_unavailable"
+        return base
+    if repair["failing_sha"] != failed_sha:
+        base["reason"] = "repair_failure_identity_mismatch"
+        return base
     if not (repair.get("reproduced_failure") is True and repair.get("repaired_tests_passed") is True
             and repair.get("causal_repair_verified") is True):
         base["reason"] = "repair_causality_not_verified"
