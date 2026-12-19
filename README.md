@@ -185,3 +185,19 @@ The initial workflow is intended for public target repositories readable by the 
 The deterministic triage builder consumes existing Issue Analyzer reports or PR Review Evidence Packets and emits a versioned JSON/Markdown triage record. It separates lifecycle classifications, evidence-linked recommendations, unresolved linked work, and actions actually applied. Labels are preserved without assuming their meaning; missing or incomplete evidence remains unknown. The triage step makes no GitHub API requests and does not assign, label, comment, close, approve, or merge.
 
 See [the structured triage contract](docs/structured-triage.md) for the schema, supported classifications, recommendation rules, CLI usage, and limitations.
+
+
+### Runtime-tracing integration status
+
+**Verified on `integration/ai-issue-lab-current` at base commit `64cf00ce8b67618d8c0ed386efe7f62c127a3e93` (2026-12-18):** the inspected CI investigation path uses static AST/test-to-source tracing. No Tracer Tree runtime-event adapter or importer was found in that path. The existing `test_source_traces` are not currently consumed by `build_incident_findings`; regression attribution is a separate static overlap ranking and does not establish causation. This is a scoped source inspection, not proof that no such code exists anywhere else in the repository or in local/unpushed work.
+
+See [the Tracer Tree integration boundary record](docs/tracer-tree-integration-status.md). This record describes current behavior only; it does not install dependencies or change runtime behavior.
+
+## Tracer Tree runtime evidence (opt-in)
+
+AI Issue Lab can consume test-scoped Tracer Tree runtime observations from GitHub Actions artifacts. This is separate from the existing static AST test-to-source analysis. The watcher validates repository, PR head SHA, workflow run/attempt and failed pytest node ID, and corroborates the tested commit SHA (which can be a PR merge commit) and artifact upload ID against the exact failed job log before adding observations to the evidence record. Instrumentation calls are excluded and process-local call identifiers are namespaced by artifact and log. Runtime calls are not treated as proof of causation.
+
+- [Integration status and verified boundaries](docs/tracer-tree-integration-status.md)
+- [How monitored repositories can upload runtime artifacts](docs/tracer-tree-ci-instrumentation.md)
+
+The producer plugin is in draft [Tracer Tree PR #29](https://github.com/1HazyOne707/tracer-tree/pull/29). No monitored repository workflow is changed automatically; runtime evidence remains unavailable until a repository explicitly opts in.

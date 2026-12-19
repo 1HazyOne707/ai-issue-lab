@@ -1,3 +1,8 @@
+# INTEGRATION_STATUS (2026-12-18): These tests validate static AST/test-to-source
+# tracing and failed-test source resolution. They do not test Tracer Tree,
+# runtime event collection, or runtime-to-test attribution. See
+# docs/tracer-tree-integration-status.md.
+
 import base64
 import unittest
 from unittest.mock import patch

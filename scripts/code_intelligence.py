@@ -1,4 +1,10 @@
-"""Deterministic, read-only source intelligence for CI incident evidence."""
+"""Deterministic, read-only source intelligence for CI incident evidence.
+
+INTEGRATION_STATUS (2026-12-18): STATIC_TEST_TO_SOURCE_ONLY.
+This module traces supported AST/call relationships; it does not execute tests,
+collect runtime events, or integrate Tracer Tree. See
+ docs/tracer-tree-integration-status.md for the verified boundary.
+"""
 from __future__ import annotations
 
 import ast

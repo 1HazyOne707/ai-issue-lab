@@ -12,7 +12,7 @@ from tests.engineering_scenarios import create_regression_repository, github_con
 
 
 class EngineeringScenarioTests(unittest.TestCase):
-    def _run_incident(self, fixture, *, logs_available=True, repo_state=None, updated_at=None):
+    def _run_incident(self, fixture, *, logs_available=True, artifact_access_error=False, repo_state=None, updated_at=None):
         now = watch_repositories.utc_now()
         updated = updated_at or (now - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
         failed_run = {
@@ -39,6 +39,10 @@ class EngineeringScenarioTests(unittest.TestCase):
                 return {"total_count": 1, "workflow_runs": [failed_run]}
             if path.endswith("/actions/runs/770/jobs"):
                 return {"total_count": 1, "jobs": [job]}
+            if path.endswith("/actions/runs/770/artifacts"):
+                if artifact_access_error:
+                    raise watch_repositories.GitHubAPIError("HTTP 403: runtime artifacts unavailable")
+                return {"total_count": 0, "artifacts": []}
             if path.endswith("/actions/workflows/9/runs"):
                 return {"total_count": 1, "workflow_runs": [previous_run]}
             if "/compare/" in path:
@@ -88,6 +92,20 @@ class EngineeringScenarioTests(unittest.TestCase):
             )
         self.assertFalse(github_mutation.called, "read-only investigation must not create GitHub comments")
         return events, errors, warnings, complete, calls, state
+
+    def test_optional_runtime_artifact_failure_does_not_block_static_investigation(self):
+        with tempfile.TemporaryDirectory(prefix="ai-issue-lab-runtime-optional-") as directory:
+            fixture = create_regression_repository(Path(directory))
+            events, errors, warnings, complete, _, _ = self._run_incident(
+                fixture, artifact_access_error=True,
+            )
+
+        self.assertTrue(complete, errors)
+        self.assertEqual(errors, [])
+        self.assertEqual(warnings, [])
+        incident = events[0]["summary"]["incident"]
+        self.assertEqual(incident["runtime_evidence"]["status"], "unavailable")
+        self.assertTrue(incident.get("test_source_traces"))
 
     def test_known_regression_is_detected_and_evidence_is_traced_end_to_end(self):
         with tempfile.TemporaryDirectory(prefix="ai-issue-lab-fixture-") as directory:

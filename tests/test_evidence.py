@@ -1,3 +1,5 @@
+"""INTEGRATION_STATUS: structured runtime evidence promotion tests."""
+
 import unittest
 from datetime import datetime, timedelta, timezone
 
@@ -93,6 +95,67 @@ class EvidenceContractTests(unittest.TestCase):
             assessed = assess_claim(claim, [record], now=NOW)
             self.assertEqual(assessed["assessment"]["status"], "supported")
             self.assertEqual(assessed["assessment"]["disposition"], "evidence_supported_not_verified")
+
+    def test_incident_builder_adds_verified_runtime_observations_without_claiming_causation(self):
+        result = build_incident_findings("acme/repo", {
+            "run_id": 7, "run_url": "https://github.com/acme/repo/actions/runs/7",
+            "conclusion": "failure", "head_sha": "abc123",
+            "runtime_evidence": {
+                "status": "verified",
+                "failed_tests": [{
+                    "test_id": "tests/test_app.py::test_failure",
+                    "outcome": "failed",
+                    "tested_commit_sha": "b" * 40,
+                    "base_sha": "c" * 40,
+                    "call_count": 2,
+                    "calls": [
+                        {"file": "src/app.py", "line": 10, "function": "app.run"},
+                        {"file": "src/db.py", "line": 24, "function": "db.load"},
+                    ],
+                    "jobs": ["tests"],
+                }],
+            },
+        }, collected_at=NOW)
+
+        runtime = [
+            item for item in result["evidence"]
+            if item["source_kind"] == "tracer_tree_runtime"
+        ]
+        self.assertEqual(len(runtime), 1)
+        self.assertEqual(runtime[0]["source_kind"], "tracer_tree_runtime")
+        self.assertEqual(len(runtime[0]["content_hash"]), 64)
+        self.assertIn("tests/test_app.py::test_failure", next(
+            item["statement"] for item in result["claims"]
+            if runtime[0]["evidence_id"] in item["evidence_ids"]
+        ))
+        self.assertEqual(runtime[0]["commit_sha"], "b" * 40)
+        claim = next(
+            item for item in result["claims"]
+            if runtime[0]["evidence_id"] in item["evidence_ids"]
+        )
+        self.assertIn("does not establish causation", claim["statement"])
+        self.assertIn("failed pytest node ID matched", claim["confidence"]["basis"])
+        self.assertEqual(claim["claim_type"], "observation")
+
+    def test_incident_builder_does_not_promote_partial_runtime_artifacts(self):
+        result = build_incident_findings("acme/repo", {
+            "run_id": 8, "run_url": "https://github.com/acme/repo/actions/runs/8",
+            "conclusion": "failure", "head_sha": "def456",
+            "runtime_evidence": {
+                "status": "partial",
+                "failed_tests": [{
+                    "test_id": "tests/test_app.py::test_failure",
+                    "outcome": "failed",
+                    "call_count": 1,
+                    "calls": [{"file": "src/app.py", "line": 10, "function": "app.run"}],
+                }],
+            },
+        }, collected_at=NOW)
+
+        self.assertFalse(any(
+            item["source_kind"] == "tracer_tree_runtime"
+            for item in result["evidence"]
+        ))
 
     def test_incident_builder_emits_only_direct_source_observations(self):
         result = build_incident_findings("acme/repo", {

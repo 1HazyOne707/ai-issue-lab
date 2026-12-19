@@ -1,4 +1,11 @@
-"""Structured provenance and conservative claim assessment for engineering findings."""
+"""Structured provenance and conservative claim assessment for engineering findings.
+
+INTEGRATION_STATUS (2026-12-18): SOURCE_OBSERVATIONS_PLUS_VERIFIED_RUNTIME_CALLS.
+Tracer Tree observations are promoted only after repository, commit, Actions
+run/attempt and failed-test identity are verified. Claims describe observed
+execution and explicitly do not assert causation.
+See docs/tracer-tree-integration-status.md.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -160,17 +167,21 @@ def build_incident_findings(
     evidence: list[dict[str, Any]] = []
     claims: list[dict[str, Any]] = []
 
-    def add_observation(statement: str, source_kind: str, source_url: str, content: Any) -> None:
+    def add_observation(
+        statement: str, source_kind: str, source_url: str, content: Any,
+        confidence_basis: str = "Directly retrieved GitHub source record.",
+        commit_sha: str | None = None,
+    ) -> None:
         if not source_url:
             return
         record = make_evidence(
             source_kind=source_kind, source_url=source_url, repository=repository,
-            commit_sha=incident.get("head_sha"), collected_at=collected_at, content=content,
+            commit_sha=commit_sha or incident.get("head_sha"), collected_at=collected_at, content=content,
         )
         evidence.append(record)
         claims.append(make_claim(
             claim_type="observation", statement=statement, evidence_ids=[record["evidence_id"]],
-            confidence_level="high", confidence_basis="Directly retrieved GitHub source record.",
+            confidence_level="high", confidence_basis=confidence_basis,
             definitive=True, created_at=collected_at,
         ))
 
@@ -197,6 +208,48 @@ def build_incident_findings(
                 "repository_source", context["source_url"],
                 {"path": context.get("path"), "line": context.get("line"),
                  "commit_sha": incident.get("head_sha"), "excerpt": context.get("excerpt")},
+            )
+
+    runtime = incident.get("runtime_evidence") or {}
+    if runtime.get("status") == "verified":
+        for test in runtime.get("failed_tests", []):
+            if not isinstance(test, dict) or test.get("outcome") != "failed":
+                continue
+            calls = test.get("calls", [])
+            if not isinstance(calls, list) or not calls:
+                continue
+            test_id = test.get("test_id")
+            if not isinstance(test_id, str) or not test_id:
+                continue
+            add_observation(
+                f"Tracer Tree recorded {len(calls)} function-call observations while failed test {test_id} was executing; this does not establish causation.",
+                "tracer_tree_runtime",
+                run_url or "",
+                {
+                    "run_id": incident.get("run_id"),
+                    "repository": repository,
+                    "head_sha": incident.get("head_sha"),
+                    "tested_commit_sha": test.get("tested_commit_sha"),
+                    "base_sha": test.get("base_sha"),
+                    "test_id": test_id,
+                    "test_outcome": "failed",
+                    "observed_call_count": test.get("call_count", len(calls)),
+                    "recorded_call_count": len(calls),
+                    "calls_truncated": test.get("call_count", len(calls)) > len(calls),
+                    "calls": calls[:250],
+                    "jobs": test.get("jobs", []),
+                    "job_ids": test.get("job_ids", []),
+                    "runtime_evidence_status": runtime.get("status"),
+                },
+                confidence_basis=(
+                    "Tracer Tree artifact was attached to the exact GitHub Actions run; "
+                    "repository, PR head SHA, run attempt, schema, and failed pytest node ID matched. "
+                    "The failed job log independently corroborated its target checkout SHA and artifact upload ID."
+                ),
+                commit_sha=(
+                    test.get("tested_commit_sha")
+                    if isinstance(test.get("tested_commit_sha"), str) else incident.get("head_sha")
+                ),
             )
 
     assessed_claims = [assess_claim(claim, evidence, now=collected_at) for claim in claims]

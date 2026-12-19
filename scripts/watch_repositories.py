@@ -1,4 +1,12 @@
-"""Collect repository activity and emit deduplicated, evidence-linked events."""
+"""Collect repository activity and emit deduplicated, evidence-linked events.
+
+INTEGRATION_STATUS (2026-12-18): STATIC_PLUS_OPT_IN_RUNTIME_EVIDENCE.
+Failed-test handling calls code_intelligence.trace_test_to_source and stores
+static results in incident.test_source_traces. Matching Tracer Tree artifacts
+are separately provenance-checked before test-scoped runtime observations are
+attached. See docs/tracer-tree-integration-status.md and
+ docs/tracer-tree-ci-instrumentation.md.
+"""
 from __future__ import annotations
 
 import argparse
@@ -22,6 +30,7 @@ if __package__:
         analyze_python_source, changed_python_symbols, extract_python_fixture_contexts,
         extract_python_symbol_contexts, trace_test_to_source,
     )
+    from .runtime_evidence import ARTIFACT_NAME_PREFIX, parse_runtime_trace_archives
     from .evidence import build_incident_findings
     from .attribution import rank_regression_candidates
 else:
@@ -29,6 +38,7 @@ else:
         analyze_python_source, changed_python_symbols, extract_python_fixture_contexts,
         extract_python_symbol_contexts, trace_test_to_source,
     )
+    from runtime_evidence import ARTIFACT_NAME_PREFIX, parse_runtime_trace_archives
     from evidence import build_incident_findings
     from attribution import rank_regression_candidates
 
@@ -170,6 +180,104 @@ def fetch_workflow_jobs(full_name: str, run_id: int, token: str) -> list[dict[st
     raise GitHubAPIError("workflow jobs pagination reached the 100-page safety limit")
 
 
+def fetch_tracer_tree_runtime_evidence(
+    full_name: str,
+    token: str,
+    run: dict[str, Any],
+    failed_test_ids: set[str],
+    *,
+    artifact_provenance: dict[int, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Fetch and validate opt-in Tracer Tree artifacts attached to this exact Actions run."""
+    run_id = run.get("id")
+    head_sha = run.get("head_sha")
+    if not isinstance(run_id, int) or not isinstance(head_sha, str) or not head_sha:
+        return {"status": "missing_incident_identity", "failed_tests": []}
+    if not failed_test_ids:
+        return {"status": "no_failed_test_ids", "failed_tests": []}
+
+    all_artifacts: list[dict[str, Any]] = []
+    listing_incomplete = False
+    for page in range(1, 11):
+        payload = request_json(
+            f"/repos/{full_name}/actions/runs/{run_id}/artifacts", token,
+            {"per_page": 100, "page": page},
+        )
+        if not isinstance(payload, dict) or not isinstance(payload.get("artifacts"), list):
+            raise GitHubAPIError("workflow runtime artifact response is missing artifacts array")
+        page_artifacts = [item for item in payload["artifacts"] if isinstance(item, dict)]
+        all_artifacts.extend(page_artifacts)
+        if len(page_artifacts) < 100:
+            break
+        if page == 10:
+            listing_incomplete = True
+
+    matching = []
+    for artifact in all_artifacts:
+        if not isinstance(artifact, dict):
+            continue
+        name = artifact.get("name")
+        if not isinstance(name, str) or not name.startswith(ARTIFACT_NAME_PREFIX):
+            continue
+        if artifact.get("expired") is True:
+            continue
+        workflow_run = artifact.get("workflow_run")
+        if isinstance(workflow_run, dict) and workflow_run.get("id") not in (None, run_id):
+            continue
+        if not isinstance(artifact.get("id"), int):
+            continue
+        matching.append(artifact)
+
+    if not matching:
+        return {
+            "status": "not_provided",
+            "repository": full_name,
+            "commit_sha": head_sha,
+            "run_id": run_id,
+            "failed_tests": [],
+        }
+
+    archives: list[bytes] = []
+    archive_provenance: list[dict[str, Any]] = []
+    artifact_names: list[str] = []
+    total_downloaded = 0
+    incomplete = listing_incomplete or len(matching) > 20
+    for artifact in matching[:20]:
+        provenance = (artifact_provenance or {}).get(artifact["id"])
+        # Artifact JSON cannot establish its own tested commit or originating job.
+        if not provenance:
+            return {"status": "unverified_checkout", "failed_tests": []}
+        size = artifact.get("size_in_bytes")
+        if isinstance(size, int) and size > MAX_LOG_ARCHIVE_BYTES:
+            incomplete = True
+            continue
+        archive = request_bytes(
+            f"/repos/{full_name}/actions/artifacts/{artifact['id']}/zip", token,
+        )
+        total_downloaded += len(archive)
+        if total_downloaded > MAX_LOG_ARCHIVE_BYTES:
+            incomplete = True
+            break
+        archives.append(archive)
+        archive_provenance.append(provenance)
+        artifact_names.append(artifact.get("name", ""))
+
+    parsed = parse_runtime_trace_archives(
+        archives,
+        expected_repository=full_name,
+        expected_commit_sha=head_sha,
+        expected_run_id=run_id,
+        expected_run_attempt=run.get("run_attempt") if isinstance(run.get("run_attempt"), int) else None,
+        failed_test_ids=failed_test_ids,
+        expected_event=run.get("event") or "",
+        archive_provenance=archive_provenance,
+    )
+    parsed["artifact_names"] = artifact_names
+    if incomplete:
+        parsed["status"] = "partial"
+    return parsed
+
+
 def _normalise_log_name(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", value.casefold())
 
@@ -198,7 +306,91 @@ def redact_context_excerpts(value: Any) -> Any:
     return value
 
 
-def extract_failed_log_excerpts(archive: bytes, failed_jobs: list[dict[str, Any]]) -> list[dict[str, str]]:
+def _normalize_job_log_line(line: str) -> str:
+    line = re.sub(r"\x1b\[[0-9;]*m", "", line)
+    return re.sub(r"^\d{4}-\d{2}-\d{2}T[0-9:.]+Z\s*", "", line)
+
+
+def _is_test_failure_line(line: str) -> bool:
+    normalized = _normalize_job_log_line(line)
+    return bool(_PYTEST_FAILURE_NODEID.match(normalized) or _UNITTEST_FAILURE.match(normalized))
+
+
+def _bounded_job_log_excerpt(lines: list[str]) -> str:
+    """Reserve budget for failure identities before selecting nearby/tail lines."""
+    failure_positions = [index for index, line in enumerate(lines) if _is_test_failure_line(line)]
+    if not failure_positions:
+        return "\n".join(lines[-80:])[-MAX_LOG_EXCERPT_CHARS:]
+    last_failure = failure_positions[-1]
+    priority = list(reversed(failure_positions))
+    priority += list(range(len(lines) - 1, max(-1, len(lines) - 31), -1))
+    priority += list(range(last_failure - 1, max(-1, last_failure - 36), -1))
+    priority += list(range(last_failure + 1, min(len(lines), last_failure + 6)))
+    selected: dict[int, str] = {}
+    remaining = MAX_LOG_EXCERPT_CHARS
+    for index in priority:
+        if index in selected or remaining <= 1:
+            continue
+        line = lines[index]
+        if len(line) + 1 > remaining:
+            if index in failure_positions:
+                line = line[:remaining - 1]
+            else:
+                continue
+        selected[index] = line
+        remaining -= len(line) + 1
+    return "\n".join(selected[index] for index in sorted(selected))
+
+
+def _failed_identity_summary(lines: list[str]) -> str:
+    """Retain node identities independently of the display excerpt budget.
+
+    Input has already been bounded and redacted; keep only failure-summary lines.
+    """
+    return "\n".join(line for line in lines if _is_test_failure_line(line))
+
+
+def _artifact_provenance_from_job_log(
+    archive: bytes, repository: str, job: dict[str, Any],
+) -> dict[int, dict[str, Any]]:
+    """Corroborate the exact target checkout and upload ID in the failed job log.
+
+    Only a unique logged target-repository checkout is accepted. A second
+    different checkout, an unavailable log or a ZIP of isolated steps cannot
+    establish this association. Repository actions can still print arbitrary
+    text; this is corroborating CI evidence, not cryptographic attestation.
+    """
+    if (len(archive) > MAX_LOG_ENTRY_BYTES or zipfile.is_zipfile(io.BytesIO(archive))
+            or not isinstance(job.get("id"), int)):
+        return {}
+    text = redact_sensitive_text(archive.decode("utf-8-sig", errors="replace"))
+    raw_lines = text.splitlines()
+    lines = [_normalize_job_log_line(line).strip() for line in raw_lines]
+    checkouts: set[str] = set()
+    target_checkout = False
+    uploads: set[int] = set()
+    for index, line in enumerate(lines):
+        if line.startswith("Syncing repository: "):
+            target_checkout = line.removeprefix("Syncing repository: ").casefold() == repository.casefold()
+        elif target_checkout and re.fullmatch(r"\[command\].*git(?:\.exe)? log -1 --format=%H", line):
+            if index + 1 < len(lines) and re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", lines[index + 1]):
+                checkouts.add(lines[index + 1].casefold())
+            target_checkout = False
+        match = re.fullmatch(r"Artifact tracer-tree-runtime-.* successfully finalized\. Artifact ID (\d+)", line)
+        if match:
+            uploads.add(int(match.group(1)))
+    if len(checkouts) != 1:
+        return {}
+    failures = extract_failed_test_nodeids([{"excerpt": _failed_identity_summary(raw_lines), "job": job.get("name")}])
+    nodeids = {record["nodeid"] for record in failures if record["framework"] == "pytest"}
+    if not nodeids:
+        return {}
+    return {artifact_id: {"artifact_id": artifact_id, "job_id": job["id"],
+                         "tested_commit_sha": next(iter(checkouts)), "failed_test_ids": nodeids}
+            for artifact_id in uploads}
+
+
+def extract_failed_log_excerpts(archive: bytes, failed_jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Extract bounded, redacted excerpts from GitHub's plain-text job logs.
 
     ZIP handling remains supported for previously archived watcher evidence, while
@@ -207,7 +399,7 @@ def extract_failed_log_excerpts(archive: bytes, failed_jobs: list[dict[str, Any]
     if len(archive) > MAX_LOG_ARCHIVE_BYTES:
         raise GitHubAPIError("workflow log response exceeds the download size limit")
     if not zipfile.is_zipfile(io.BytesIO(archive)):
-        excerpts: list[dict[str, str]] = []
+        excerpts: list[dict[str, Any]] = []
         extracted_bytes = 0
         for job in failed_jobs:
             job_name = str(job.get("name") or "")
@@ -226,19 +418,20 @@ def extract_failed_log_excerpts(archive: bytes, failed_jobs: list[dict[str, Any]
                 })
                 continue
             extracted_bytes += len(archive)
-            lines = archive.decode("utf-8-sig", errors="replace").splitlines()
-            excerpt = "\n".join(lines[-80:])[-MAX_LOG_EXCERPT_CHARS:]
+            lines = redact_sensitive_text(archive.decode("utf-8-sig", errors="replace")).splitlines()
+            excerpt = _bounded_job_log_excerpt(lines)
             excerpts.append({
                 "job": redact_sensitive_text(job_name),
                 "step": redact_sensitive_text("; ".join(failed_steps) or "Job log"),
                 "file": "job.log",
-                "excerpt": redact_sensitive_text(excerpt),
+                "excerpt": excerpt,
+                "failure_summary": _failed_identity_summary(lines),
                 "status": "available",
                 "redaction_status": "best_effort",
             })
         return excerpts
 
-    excerpts: list[dict[str, str]] = []
+    excerpts: list[dict[str, Any]] = []
     try:
         with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
             entries = [info for info in bundle.infolist() if not info.is_dir()]
@@ -287,13 +480,14 @@ def extract_failed_log_excerpts(archive: bytes, failed_jobs: list[dict[str, Any]
                                 continue
                         except (KeyError, OSError, RuntimeError, NotImplementedError):
                             continue
-                        lines = raw_content.decode("utf-8", errors="replace").splitlines()
-                        excerpt = "\n".join(lines[-80:])[-MAX_LOG_EXCERPT_CHARS:]
+                        lines = redact_sensitive_text(raw_content.decode("utf-8", errors="replace")).splitlines()
+                        excerpt = _bounded_job_log_excerpt(lines)
                         excerpts.append({
                             "job": redact_sensitive_text(job_name),
                             "step": redact_sensitive_text(step_name),
                             "file": redact_sensitive_text(info.filename),
-                            "excerpt": redact_sensitive_text(excerpt),
+                            "excerpt": excerpt,
+                            "failure_summary": _failed_identity_summary(lines),
                             "status": "available",
                             "redaction_status": "best_effort",
                         })
@@ -499,11 +693,6 @@ def fetch_source_contexts(
 _PYTEST_FAILURE_NODEID = re.compile(
     r"^\s*(?:FAILED|ERROR)\s+(?P<nodeid>(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.py::[^\s]+)"
 )
-
-
-_PYTEST_FAILURE_NODEID = re.compile(
-    r"^\s*(?:FAILED|ERROR)\s+(?P<nodeid>(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.py::[^\s]+)"
-)
 _UNITTEST_FAILURE = re.compile(
     r"^\s*(?:ERROR|FAIL):\s+(?P<method>[A-Za-z_][A-Za-z0-9_]*)\s+"
     r"\((?P<qualified>[A-Za-z_][A-Za-z0-9_.]*)\)\s*$"
@@ -514,12 +703,10 @@ def extract_failed_test_nodeids(log_excerpts: list[dict[str, Any]]) -> list[dict
     """Extract exact pytest node IDs and unittest failure/error test identities."""
     found: dict[str, dict[str, str]] = {}
     for excerpt in log_excerpts:
-        text = excerpt.get("excerpt")
-        if not isinstance(text, str):
-            continue
+        text = "\n".join(value for key in ("failure_summary", "excerpt")
+                         if isinstance(value := excerpt.get(key), str))
         for line in text.splitlines():
-            normalized = re.sub(r"\x1b\[[0-9;]*m", "", line)
-            normalized = re.sub(r"^\d{4}-\d{2}-\d{2}T[0-9:.]+Z\s*", "", normalized)
+            normalized = _normalize_job_log_line(line)
             match = _PYTEST_FAILURE_NODEID.match(normalized)
             framework = "pytest"
             if match:
@@ -1013,6 +1200,7 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
         "head_sha": run.get("head_sha"), "created_at": run.get("created_at"),
         "run_url": run.get("html_url"), "failed_jobs": [], "log_excerpts": [],
         "previous_successful_run": None, "evidence_errors": [],
+        "runtime_evidence": {"status": "not_attempted", "failed_tests": []},
     }
     try:
         jobs = fetch_workflow_jobs(full_name, int(run_id), token)
@@ -1032,12 +1220,18 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
         ]
         incident["jobs_status"] = "retrieved"
         logs_failed = False
+        runtime_artifact_provenance: dict[int, dict[str, Any]] = {}
+        ambiguous_artifact_ids: set[int] = set()
         for job in jobs:
             if job.get("conclusion") not in FAILURE_CONCLUSIONS or not job.get("id"):
                 continue
             try:
                 archive = request_bytes(f"/repos/{full_name}/actions/jobs/{job['id']}/logs", token)
                 incident["log_excerpts"].extend(extract_failed_log_excerpts(archive, [job]))
+                for artifact_id, provenance in _artifact_provenance_from_job_log(archive, full_name, job).items():
+                    if artifact_id in runtime_artifact_provenance:
+                        ambiguous_artifact_ids.add(artifact_id)
+                    runtime_artifact_provenance[artifact_id] = provenance
             except GitHubAPIError as exc:
                 logs_failed = True
                 incident["evidence_errors"].append(f"logs for job {job.get('name')}: {exc}")
@@ -1046,6 +1240,25 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
         incident["logs_status"] = "retrieved" if available_logs and not truncated_logs and not logs_failed else (
             "partial" if available_logs else "truncated" if truncated_logs else "unavailable"
         )
+        failed_nodeids = {
+            item["nodeid"] for item in extract_failed_test_nodeids(incident["log_excerpts"])
+            if isinstance(item.get("nodeid"), str)
+        }
+        for artifact_id in ambiguous_artifact_ids:
+            runtime_artifact_provenance.pop(artifact_id, None)
+        try:
+            incident["runtime_evidence"] = fetch_tracer_tree_runtime_evidence(
+                full_name, token, run, failed_nodeids,
+                artifact_provenance=runtime_artifact_provenance,
+            )
+        except (GitHubAPIError, TypeError, ValueError, OSError, RuntimeError) as exc:
+            # Runtime artifacts are optional. Their unavailability must not
+            # block the existing static investigation or watcher checkpoint.
+            incident["runtime_evidence"] = {
+                "status": "unavailable",
+                "error": str(exc),
+                "failed_tests": [],
+            }
     except (GitHubAPIError, ValueError, TypeError) as exc:
         incident["jobs_status"] = "failed"
         incident["logs_status"] = "not_attempted"
@@ -1737,6 +1950,18 @@ def render_markdown(report: dict[str, Any]) -> str:
                     for candidate in test_candidates.get("matches", []):
                         lines.append(f"  - `{candidate['source_file']}` → `{candidate['test_file']}` (filename convention only; not executed)")
                 lines.append(f"- Source context: {incident.get('source_context_status', 'not_attempted')}")
+                runtime_evidence = incident.get("runtime_evidence") or {}
+                runtime_status = runtime_evidence.get("status", "not_attempted")
+                lines.append("- Tracer Tree runtime evidence: " + str(runtime_status))
+                for runtime_test in runtime_evidence.get("failed_tests", []):
+                    runtime_calls = runtime_test.get("calls", [])
+                    runtime_count = runtime_test.get("call_count", len(runtime_calls))
+                    runtime_test_id = runtime_test.get("test_id")
+                    lines.append("- Runtime observations for " + str(runtime_test_id) + ": " + str(runtime_count) + " function calls (execution association only; not causal proof)")
+                    if runtime_test.get("tested_commit_sha"):
+                        lines.append("  - Tested commit: " + str(runtime_test.get("tested_commit_sha")))
+                    for runtime_call in runtime_calls[:15]:
+                        lines.append("  - " + str(runtime_call.get("file")) + ":" + str(runtime_call.get("line")) + " " + str(runtime_call.get("function")))
                 for trace in incident.get("test_source_traces", []):
                     lines.append(
                         f"- Test-to-source trace: `{trace.get('nodeid')}` → `{trace.get('implementation_path')}`; "
