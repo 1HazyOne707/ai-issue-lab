@@ -6,6 +6,8 @@ does not infer causation from file overlap or a passing test alone.
 from __future__ import annotations
 
 from typing import Any
+import hashlib
+import json
 
 SCHEMA_VERSION = "1.0"
 
@@ -31,6 +33,16 @@ def validate_diagnosis(diagnosis: dict[str, Any], repair: dict[str, Any] | None)
     if not isinstance(diagnosis, dict) or not diagnosis.get("frozen_at") or not diagnosis.get("candidates"):
         base["reason"] = "frozen_diagnosis_unavailable"
         return base
+    if diagnosis.get("sha256"):
+        payload = {"failed_sha": diagnosis.get("failed_sha"),
+                   "attribution": diagnosis.get("attribution")}
+        expected = hashlib.sha256(json.dumps(
+            payload, sort_keys=True, separators=(",", ":"),
+        ).encode()).hexdigest()
+        if expected != diagnosis["sha256"] or diagnosis.get("candidates") != (
+            diagnosis.get("attribution") or {}).get("candidates"):
+            base["reason"] = "frozen_diagnosis_integrity_failed"
+            return base
     if not isinstance(repair, dict):
         base["reason"] = "verified_repair_unavailable"
         return base

@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "historical_run": 48684049196,
+  "replay_run": 50413242710,
+  "original_diagnosis_status": "ranked",
+  "original_candidate_count": 8,
+  "frozen_diagnosis_sha256": "c65d6f6368de343c4552e0ebe0147d9cc0f2b4ef13dd3ca3c7136f5109d16aef",
+  "repair_discovery": {
+    "status": "not_found",
+    "reason": "no_later_successful_run_same_workflow_branch"
+  },
+  "historical_repair_evidence": {
+    "failing_sha": "ef10215a28e6a4f99da719cda0b3ec96120444fa",
+    "repaired_sha": "a8815f8dfd7680abf259b0288893916e36ae79c4",
+    "failing_test_ids": [
+      "tests/test_build_triage.py::BuildTriageTests::test_issue_closing_reference_is_preserved_but_not_resolved",
+      "tests/test_build_triage.py::BuildTriageTests::test_unresolved_linked_issue_error_is_not_treated_as_closed"
+    ],
+    "reproduced_failure": true,
+    "repaired_tests_passed": true,
+    "causal_repair_verified": false,
+    "changed_files": [
+      {
+        "filename": "scripts/build_triage.py"
+      }
+    ],
+    "provenance": {
+      "original_run": 48684049196,
+      "replay_run": 50413242710,
+      "repair_commit": "a8815f8dfd7680abf259b0288893916e36ae79c4",
+      "comparison_status": "diverged",
+      "note": "Repaired tests passed in replay; no isolated causal repair proof. Original and merged branches diverged."
+    }
+  },
+  "validation": {
+    "schema_version": "1.0",
+    "status": "unverified",
+    "accuracy": null,
+    "precision": null,
+    "recall": null,
+    "reason": "repair_causality_not_verified",
+    "matches": [],
+    "limitations": [
+      "Location overlap is not a causal explanation or proof of root cause."
+    ]
+  }
+}

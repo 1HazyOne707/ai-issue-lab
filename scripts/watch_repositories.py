@@ -1524,15 +1524,48 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
         incident["comparison_status"] = "failed"
         incident["commit_comparison_status"] = "not_attempted"
         incident["evidence_errors"].append(f"previous successful run comparison: {exc}")
-    # Post-diagnosis evaluation is evidence-gated and never changes the suspect ranking.
+    # Freeze the original diagnosis BEFORE consulting subsequent runs or repairs.
     try:
+        from .repair_discovery import freeze_diagnosis, discover_repair_candidate
         from .diagnosis_validation import validate_diagnosis
     except ImportError:
+        from repair_discovery import freeze_diagnosis, discover_repair_candidate
         from diagnosis_validation import validate_diagnosis
-    frozen_diagnosis = dict(incident.get("regression_attribution") or {})
-    frozen_diagnosis["frozen_at"] = incident.get("diagnosis_frozen_at")
+    incident["frozen_diagnosis"] = freeze_diagnosis(
+        incident.get("regression_attribution") or {},
+        failed_sha=str(incident.get("head_sha") or ""),
+    )
+    incident["repair_discovery"] = {"status": "not_attempted"}
+    if run.get("workflow_id") and run.get("head_branch") and run.get("created_at") and run.get("head_sha"):
+        try:
+            payload = request_json(
+                f"/repos/{full_name}/actions/workflows/{run['workflow_id']}/runs",
+                token, {"branch": run["head_branch"], "status": "success", "per_page": PAGE_SIZE},
+            )
+            if not isinstance(payload, dict) or not isinstance(payload.get("workflow_runs"), list):
+                raise GitHubAPIError("repair discovery response missing workflow_runs")
+            later = sorted(
+                (r for r in payload["workflow_runs"] if isinstance(r, dict)
+                 and r.get("conclusion") == "success"
+                 and r.get("head_branch") == run.get("head_branch")
+                 and r.get("created_at", "") > run["created_at"]
+                 and r.get("head_sha") and r.get("head_sha") != run["head_sha"]),
+                key=lambda r: (r["created_at"], str(r.get("id", ""))),
+            )
+            comparison = None
+            if later:
+                comparison = fetch_commit_comparison(
+                    full_name, token, str(run["head_sha"]), str(later[0]["head_sha"]),
+                )
+            incident["repair_discovery"] = discover_repair_candidate(run, later, comparison)
+        except GitHubAPIError as exc:
+            incident["repair_discovery"] = {"status": "failed", "error": str(exc)}
+    else:
+        incident["repair_discovery"] = {"status": "insufficient_run_metadata"}
+    # A green run is only a candidate. Validation requires independently
+    # reproduced failing/passing tests and causal repair verification.
     incident["diagnosis_validation"] = validate_diagnosis(
-        frozen_diagnosis, incident.get("verified_repair"),
+        incident["frozen_diagnosis"], incident.get("verified_repair"),
     )
     incident["findings"] = build_incident_findings(
         full_name, incident, collected_at=utc_now().isoformat(),
