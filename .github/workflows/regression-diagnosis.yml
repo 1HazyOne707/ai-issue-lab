@@ -1,0 +1,63 @@
+name: Historical regression diagnosis
+on:
+  pull_request:
+    paths:
+      - 'scripts/diagnose_regression.py'
+      - '.github/workflows/regression-diagnosis.yml'
+      - 'tests/fixtures/triage-regression-cases.json'
+permissions:
+  contents: read
+jobs:
+  historical-replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Reconstruct actual failed and repaired source and test snapshots
+        shell: bash
+        run: |
+          set -euo pipefail
+          failed=ef10215a28e6a4f99da719cda0b3ec96120444fa
+          repaired=a8815f8dfd7680abf259b0288893916e36ae79c4
+          for snapshot in failed repaired; do
+            mkdir -p "$RUNNER_TEMP/$snapshot/scripts" "$RUNNER_TEMP/$snapshot/tests"
+            for path in scripts/build_triage.py tests/test_build_triage.py; do
+              git show "${!snapshot}:$path" > "$RUNNER_TEMP/$snapshot/$path"
+            done
+          done
+          python -m scripts.diagnose_regression \
+            --failed-root "$RUNNER_TEMP/failed" --repaired-root "$RUNNER_TEMP/repaired" \
+            --source-file scripts/build_triage.py --test-file tests/test_build_triage.py \
+            --cases tests/fixtures/triage-regression-cases.json \
+            --output "$RUNNER_TEMP/diagnosis.json"
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          p = Path(os.environ["RUNNER_TEMP"]) / "diagnosis.json"
+          report = json.loads(p.read_text())
+          report["historical_run_id"] = 48684049196
+          report["failed_revision"] = "ef10215a28e6a4f99da719cda0b3ec96120444fa"
+          report["repaired_revision"] = "a8815f8dfd7680abf259b0288893916e36ae79c4"
+          report["validation_run_id"] = os.environ["GITHUB_RUN_ID"]
+          report["validation_revision"] = os.environ["GITHUB_SHA"]
+          p.write_text(json.dumps(report, indent=2) + "\n")
+          print(p.read_text())
+          cases = report["cases"]
+          assert len(cases) == 2
+          assert cases[0]["diagnosis"] == "implementation_change_isolates_failure"
+          assert cases[1]["diagnosis"] == "test_change_isolates_failure"
+          assert [(h["path"], h["old_start"]) for h in cases[0]["isolated_hunks"]] == [("scripts/build_triage.py", 14)]
+          assert [(h["path"], h["new_start"]) for h in cases[1]["isolated_hunks"]] == [("tests/test_build_triage.py", 124)]
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: historical-regression-diagnosis-${{ github.run_id }}
+          path: ${{ runner.temp }}/diagnosis.json
+          if-no-files-found: error
