@@ -1524,6 +1524,87 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
         incident["comparison_status"] = "failed"
         incident["commit_comparison_status"] = "not_attempted"
         incident["evidence_errors"].append(f"previous successful run comparison: {exc}")
+    # Freeze the original diagnosis BEFORE consulting subsequent runs or repairs.
+    try:
+        from .repair_discovery import freeze_diagnosis, discover_repair_candidate
+        from .diagnosis_validation import validate_diagnosis
+    except ImportError:
+        from repair_discovery import freeze_diagnosis, discover_repair_candidate
+        from diagnosis_validation import validate_diagnosis
+    incident["frozen_diagnosis"] = freeze_diagnosis(
+        incident.get("regression_attribution") or {},
+        failed_sha=str(incident.get("head_sha") or ""),
+    )
+    incident["repair_discovery"] = {"status": "not_attempted"}
+    if run.get("workflow_id") and run.get("head_branch") and run.get("created_at") and run.get("head_sha"):
+        try:
+            payload = request_json(
+                f"/repos/{full_name}/actions/workflows/{run['workflow_id']}/runs",
+                token, {"branch": run["head_branch"], "status": "success", "per_page": PAGE_SIZE},
+            )
+            if not isinstance(payload, dict) or not isinstance(payload.get("workflow_runs"), list):
+                raise GitHubAPIError("repair discovery response missing workflow_runs")
+            later = sorted(
+                (r for r in payload["workflow_runs"] if isinstance(r, dict)
+                 and r.get("conclusion") == "success"
+                 and r.get("head_branch") == run.get("head_branch")
+                 and r.get("created_at", "") > run["created_at"]
+                 and r.get("head_sha") and r.get("head_sha") != run["head_sha"]),
+                key=lambda r: (r["created_at"], str(r.get("id", ""))),
+            )
+            comparison = None
+            if later:
+                comparison = fetch_commit_comparison(
+                    full_name, token, str(run["head_sha"]), str(later[0]["head_sha"]),
+                )
+            incident["repair_discovery"] = discover_repair_candidate(run, later, comparison)
+            if incident["repair_discovery"].get("status") == "not_found":
+                try:
+                    from .repair_discovery import discover_merged_pr_repair
+                except ImportError:
+                    from repair_discovery import discover_merged_pr_repair
+                prs = request_json(
+                    f"/repos/{full_name}/pulls", token,
+                    {"state": "closed", "sort": "updated", "direction": "desc", "per_page": 50},
+                )
+                if not isinstance(prs, list):
+                    raise GitHubAPIError("merged PR discovery expected an array")
+                merged = [pr for pr in prs if isinstance(pr, dict) and pr.get("merged_at")][:20]
+                by_pr: dict[int, list[dict[str, Any]]] = {}
+                diffs: dict[int, dict[str, Any]] = {}
+                for pr in merged:
+                    number = pr.get("number")
+                    if not isinstance(number, int):
+                        continue
+                    commits = request_json(
+                        f"/repos/{full_name}/pulls/{number}/commits", token,
+                        {"per_page": PAGE_SIZE},
+                    )
+                    if not isinstance(commits, list) or len(commits) >= PAGE_SIZE:
+                        continue  # Cannot establish complete ancestry.
+                    by_pr[number] = commits
+                    shas = [c.get("sha") for c in commits if isinstance(c, dict)]
+                    if run["head_sha"] in shas and shas.index(run["head_sha"]) < len(shas) - 1:
+                        diffs[number] = fetch_commit_comparison(
+                            full_name, token, str(run["head_sha"]), str(shas[-1]),
+                        )
+                incident["repair_discovery"] = discover_merged_pr_repair(
+                    str(run["head_sha"]), merged, by_pr, diffs,
+                )
+        except GitHubAPIError as exc:
+            incident["repair_discovery"] = {"status": "failed", "error": str(exc)}
+    else:
+        incident["repair_discovery"] = {"status": "insufficient_run_metadata"}
+    # A green run is only a candidate. Validation requires independently
+    # reproduced failing/passing tests and causal repair verification.
+    incident["diagnosis_validation"] = validate_diagnosis(
+        incident["frozen_diagnosis"], incident.get("verified_repair"),
+    )
+    try:
+        from .replay_planning import plan_replay
+    except ImportError:
+        from replay_planning import plan_replay
+    incident["replay_plan"] = plan_replay(incident, incident["repair_discovery"])
     incident["findings"] = build_incident_findings(
         full_name, incident, collected_at=utc_now().isoformat(),
     )
@@ -1714,6 +1795,34 @@ def compact_user(value: Any) -> str | None:
     return value.get("login") if isinstance(value, dict) else None
 
 
+def find_later_repair(full_name: str, token: str, run: dict[str, Any]) -> dict[str, Any]:
+    """Read-only follow-up. A green run is a candidate, never verified causality."""
+    try:
+        from .repair_discovery import discover_repair_candidate
+    except ImportError:
+        from repair_discovery import discover_repair_candidate
+    if not all(run.get(k) for k in ("workflow_id", "head_branch", "created_at", "head_sha")):
+        return {"status": "insufficient_run_metadata"}
+    payload = request_json(
+        f"/repos/{full_name}/actions/workflows/{run['workflow_id']}/runs", token,
+        {"branch": run["head_branch"], "status": "success", "per_page": PAGE_SIZE},
+    )
+    if not isinstance(payload, dict) or not isinstance(payload.get("workflow_runs"), list):
+        raise GitHubAPIError("repair follow-up missing workflow_runs")
+    later = sorted(
+        (r for r in payload["workflow_runs"] if isinstance(r, dict)
+         and r.get("conclusion") == "success"
+         and r.get("workflow_id") == run["workflow_id"]
+         and r.get("head_branch") == run["head_branch"]
+         and r.get("created_at", "") > run["created_at"]
+         and r.get("head_sha") and r["head_sha"] != run["head_sha"]),
+        key=lambda r: (r["created_at"], str(r.get("id", ""))),
+    )
+    comparison = (fetch_commit_comparison(full_name, token, str(run["head_sha"]),
+                                          str(later[0]["head_sha"])) if later else None)
+    return discover_repair_candidate(run, later, comparison)
+
+
 def scan_repository(
     full_name: str, token: str, repo_state: dict[str, Any], lookback_hours: int,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], bool]:
@@ -1858,6 +1967,11 @@ def scan_repository(
         incident_evidence[failure_key] = {
             "status": "pending" if evidence_errors else "complete",
             "updated_at": run.get("updated_at"),
+            "repair_status": (incident.get("repair_discovery") or {}).get("status", "unknown"),
+            "repair_checked_at": now.isoformat(),
+            "run_metadata": {key: run.get(key) for key in (
+                "id", "head_sha", "workflow_id", "head_branch", "created_at", "updated_at"
+            )},
         }
         if evidence_errors:
             complete = False
@@ -1876,6 +1990,38 @@ def scan_repository(
             },
             mark_seen=not bool(evidence_errors),
         )
+
+    # Repair follow-up must survive the original failure leaving the lookback window.
+    # Keep the original diagnosis frozen; only candidate metadata is refreshed.
+    for key, evidence_state in incident_evidence.items():
+        if not isinstance(evidence_state, dict) or evidence_state.get("status") != "complete":
+            continue
+        run_meta = evidence_state.get("run_metadata")
+        if not isinstance(run_meta, dict) or not run_meta.get("id"):
+            continue  # Legacy checkpoints have no sufficient provenance.
+        if evidence_state.get("repair_status") in ("verified", "not_applicable"):
+            continue
+        last = parse_time(evidence_state.get("repair_checked_at"), now - timedelta(days=2))
+        if now - last < timedelta(hours=12):
+            continue
+        try:
+            previous_candidate = evidence_state.get("repair_candidate") or {}
+            candidate = find_later_repair(full_name, token, run_meta)
+            evidence_state["repair_checked_at"] = now.isoformat()
+            evidence_state["repair_status"] = candidate.get("status", "unknown")
+            evidence_state["repair_candidate"] = candidate
+            if (candidate.get("status") == "candidate_only"
+                    and candidate.get("candidate_sha") != previous_candidate.get("candidate_sha")):
+                record_event(
+                    events, seen, full_name, "repair_candidate",
+                    str(run_meta["id"]) + ":" + str(candidate.get("candidate_sha")),
+                    now.isoformat(), now.isoformat(),
+                    candidate.get("pr_url") or candidate.get("candidate_url"),
+                    {"failed_run_id": run_meta["id"], "repair": candidate,
+                     "verification": "pending"},
+                )
+        except GitHubAPIError as exc:
+            warnings.append(f"repair follow-up for run {run_meta['id']}: {exc}")
 
     if complete:
         repo_state["last_successful_scan"] = now.isoformat()
