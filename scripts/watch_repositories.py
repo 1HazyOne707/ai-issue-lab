@@ -1524,6 +1524,16 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
         incident["comparison_status"] = "failed"
         incident["commit_comparison_status"] = "not_attempted"
         incident["evidence_errors"].append(f"previous successful run comparison: {exc}")
+    # Post-diagnosis evaluation is evidence-gated and never changes the suspect ranking.
+    try:
+        from .diagnosis_validation import validate_diagnosis
+    except ImportError:
+        from diagnosis_validation import validate_diagnosis
+    frozen_diagnosis = dict(incident.get("regression_attribution") or {})
+    frozen_diagnosis["frozen_at"] = incident.get("diagnosis_frozen_at")
+    incident["diagnosis_validation"] = validate_diagnosis(
+        frozen_diagnosis, incident.get("verified_repair"),
+    )
     incident["findings"] = build_incident_findings(
         full_name, incident, collected_at=utc_now().isoformat(),
     )
