@@ -1600,6 +1600,11 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
     incident["diagnosis_validation"] = validate_diagnosis(
         incident["frozen_diagnosis"], incident.get("verified_repair"),
     )
+    try:
+        from .replay_planning import plan_replay
+    except ImportError:
+        from replay_planning import plan_replay
+    incident["replay_plan"] = plan_replay(incident, incident["repair_discovery"])
     incident["findings"] = build_incident_findings(
         full_name, incident, collected_at=utc_now().isoformat(),
     )
