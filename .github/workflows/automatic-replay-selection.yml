@@ -1,0 +1,71 @@
+name: Automatic historical replay selection
+on:
+  pull_request:
+    paths:
+      - 'scripts/replay_planning.py'
+      - 'scripts/execute_replay_plan.py'
+      - 'scripts/watch_repositories.py'
+      - '.github/workflows/automatic-replay-selection.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Select using the historical failed run ID only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/replay"
+          python -m scripts.replay_planning --repository "$GITHUB_REPOSITORY" \
+            --run-id 48684049196 --output "$RUNNER_TEMP/replay/plan.json" \
+            --snapshot-dir "$RUNNER_TEMP/replay/snapshots"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: automatic-replay-inputs-${{ github.run_id }}
+          path: ${{ runner.temp }}/replay/
+          if-no-files-found: error
+  experiment:
+    needs: select
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: automatic-replay-inputs-${{ github.run_id }}
+          path: ${{ runner.temp }}/replay
+      - name: Run selected experiment without API credentials
+        run: |
+          python -m scripts.execute_replay_plan --trusted-runner \
+            --plan "$RUNNER_TEMP/replay/plan.json" --snapshots "$RUNNER_TEMP/replay/snapshots" \
+            --output "$RUNNER_TEMP/diagnosis.json"
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          report = json.loads((Path(os.environ["RUNNER_TEMP"]) / "diagnosis.json").read_text())
+          assert report["replay_plan"]["repaired_run_id"] == 48684261700
+          assert {c["diagnosis"] for c in report["cases"]} == {
+              "implementation_change_isolates_failure", "test_change_isolates_failure"}
+          assert len(report["cases"]) == 2
+          assert all(len(c["isolated_hunks"]) == 1 for c in report["cases"])
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: automatically-selected-diagnosis-${{ github.run_id }}
+          path: ${{ runner.temp }}/diagnosis.json
+          if-no-files-found: error
