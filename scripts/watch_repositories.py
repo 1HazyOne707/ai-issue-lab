@@ -30,6 +30,7 @@ if __package__:
         analyze_python_source, changed_python_symbols, extract_python_fixture_contexts,
         extract_python_symbol_contexts, trace_test_to_source,
     )
+    from .replay_planning import select_replay
     from .runtime_evidence import ARTIFACT_NAME_PREFIX, parse_runtime_trace_archives
     from .evidence import build_incident_findings
     from .attribution import rank_regression_candidates
@@ -38,6 +39,7 @@ else:
         analyze_python_source, changed_python_symbols, extract_python_fixture_contexts,
         extract_python_symbol_contexts, trace_test_to_source,
     )
+    from replay_planning import select_replay
     from runtime_evidence import ARTIFACT_NAME_PREFIX, parse_runtime_trace_archives
     from evidence import build_incident_findings
     from attribution import rank_regression_candidates
@@ -1524,6 +1526,14 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
         incident["comparison_status"] = "failed"
         incident["commit_comparison_status"] = "not_attempted"
         incident["evidence_errors"].append(f"previous successful run comparison: {exc}")
+    try:
+        incident["replay_plan"] = select_replay(
+            full_name, token, run, incident, request_json, fetch_workflow_jobs,
+            request_bytes, redact_sensitive_text,
+        )
+    except (GitHubAPIError, ValueError, TypeError, KeyError, OSError) as exc:
+        incident["replay_plan"] = {"status": "planning_unavailable", "execution": "not_executed",
+                                   "reason": redact_sensitive_text(str(exc))}
     incident["findings"] = build_incident_findings(
         full_name, incident, collected_at=utc_now().isoformat(),
     )
@@ -1821,6 +1831,16 @@ def scan_repository(
         and key not in incident_evidence
     ]
     workflow_since = previous
+    pending_replay_keys = [
+        key for key, value in incident_evidence.items()
+        if isinstance(value, dict) and value.get("replay_status") == "awaiting_later_success"
+        and parse_time(value.get("updated_at"), now) >= now - timedelta(days=90)
+    ]
+    if pending_replay_keys:
+        workflow_since = min([workflow_since, *[
+            parse_time(incident_evidence[key].get("updated_at"), previous) - timedelta(minutes=5)
+            for key in pending_replay_keys
+        ]])
     if legacy_failure_keys:
         legacy_times = []
         for key in legacy_failure_keys:
@@ -1829,7 +1849,7 @@ def scan_repository(
                 observed_at = parse_time(seen.get(key), previous)
                 legacy_times.append(parse_time(parts[3], observed_at) - timedelta(minutes=5))
         if legacy_times:
-            workflow_since = min([previous, *legacy_times])
+            workflow_since = min([workflow_since, *legacy_times])
     try:
         runs, run_warnings = fetch_workflow_runs(full_name, token, workflow_since)
         warnings.extend(run_warnings)
@@ -1848,16 +1868,22 @@ def scan_repository(
             continue
         failure_key = f"{full_name}:{event_key('workflow_failure', run.get('id'), run.get('updated_at'))}"
         evidence_state = incident_evidence.get(failure_key)
-        if isinstance(evidence_state, dict) and evidence_state.get("status") == "complete":
+        if (isinstance(evidence_state, dict) and evidence_state.get("status") == "complete"
+                and evidence_state.get("replay_status") != "awaiting_later_success"):
             continue
         # Legacy watcher state stored only a seen timestamp, not evidence completeness.
         # Revisit those failures once and replace the old dedup marker with an explicit status.
-        seen.pop(failure_key, None)
         incident = build_ci_incident(full_name, token, run)
         evidence_errors = incident.get("evidence_errors") or []
+        replay_status = (incident.get("replay_plan") or {}).get("status")
+        was_pending = isinstance(evidence_state, dict) and evidence_state.get("replay_status") == "awaiting_later_success"
+        if was_pending and replay_status == "awaiting_later_success" and not evidence_errors:
+            continue
+        seen.pop(failure_key, None)
         incident_evidence[failure_key] = {
             "status": "pending" if evidence_errors else "complete",
             "updated_at": run.get("updated_at"),
+            "replay_status": replay_status,
         }
         if evidence_errors:
             complete = False
@@ -1950,6 +1976,10 @@ def render_markdown(report: dict[str, Any]) -> str:
                     for candidate in test_candidates.get("matches", []):
                         lines.append(f"  - `{candidate['source_file']}` → `{candidate['test_file']}` (filename convention only; not executed)")
                 lines.append(f"- Source context: {incident.get('source_context_status', 'not_attempted')}")
+                replay = incident.get("replay_plan") or {}
+                lines.append("- Experimental replay plan: " + str(replay.get("status", "not_attempted")) + " (target code not executed)")
+                if replay.get("repaired_run_id"):
+                    lines.append("- Selected later successful run: " + str(replay["repaired_run_id"]))
                 runtime_evidence = incident.get("runtime_evidence") or {}
                 runtime_status = runtime_evidence.get("status", "not_attempted")
                 lines.append("- Tracer Tree runtime evidence: " + str(runtime_status))
