@@ -1,47 +1,160 @@
 {
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "historical_run": 48684049196,
   "replay_run": 50413242710,
-  "original_diagnosis_status": "ranked",
-  "original_candidate_count": 8,
   "frozen_diagnosis_sha256": "c65d6f6368de343c4552e0ebe0147d9cc0f2b4ef13dd3ca3c7136f5109d16aef",
+  "original_candidate_count": 8,
   "repair_discovery": {
-    "status": "not_found",
-    "reason": "no_later_successful_run_same_workflow_branch"
-  },
-  "historical_repair_evidence": {
+    "status": "candidate_only",
+    "source": "merged_pr_ancestry",
+    "pr_number": 56,
+    "pr_url": "https://github.com/1HazyOne707/ai-issue-lab/pull/56",
     "failing_sha": "ef10215a28e6a4f99da719cda0b3ec96120444fa",
-    "repaired_sha": "a8815f8dfd7680abf259b0288893916e36ae79c4",
+    "candidate_sha": "5e9b33ed10a66ab0c011bb880c412d031f4d7e42",
+    "merged_at": "2026-12-14T05:52:46Z",
+    "changed_files": [
+      {
+        "filename": "scripts/build_triage.py",
+        "patch": "@@ -11,8 +11,8 @@\n \n SCHEMA_VERSION = \"1.0\"\n CLOSING_REFERENCE = re.compile(\n-    r\"\\\\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\\\\s+\"\n-    r\"(?:(?P<owner>[\\\\w.-]+)/(?P<repo>[\\\\w.-]+))?#(?P<number>[1-9]\\\\d*)\\\\b\",\n+    r\"\\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\\s+\"\n+    r\"(?:(?P<owner>[\\w.-]+)/(?P<repo>[\\w.-]+))?#(?P<number>[1-9]\\d*)\\b\",\n     re.IGNORECASE,\n )\n FAILURE_CONCLUSIONS = {\"failure\", \"timed_out\", \"cancelled\", \"action_required\"}"
+      },
+      {
+        "filename": "tests/test_build_triage.py",
+        "patch": "@@ -61,7 +61,13 @@ def test_open_unassigned_issue_recommends_owner_and_preserves_unknown_labels(sel\n         self.assertEqual(record[\"source\"][\"repository\"], \"acme/widget\")\n         self.assertEqual(record[\"item\"][\"attributes\"][\"labels\"], [\"bug\", \"priority:unreviewed\"])\n         self.assertEqual(record[\"coverage\"][\"labels_preserved\"], [\"bug\", \"priority:unreviewed\"])\n+        self.assertEqual(record[\"schema_version\"], \"1.0\")\n         self.assertEqual(record[\"recommendations\"][0][\"action\"], \"consider_assigning_an_owner\")\n+        recommendation = record[\"recommendations\"][0]\n+        evidence_refs = {item[\"ref\"] for item in record[\"evidence\"]}\n+        self.assertGreaterEqual(recommendation[\"confidence\"], 0.0)\n+        self.assertLessEqual(recommendation[\"confidence\"], 1.0)\n+        self.assertTrue(set(recommendation[\"evidence_refs\"]).issubset(evidence_refs))\n         self.assertFalse(record[\"recommendations\"][0][\"action_applied\"])\n         self.assertEqual(record[\"actions_applied\"], [])\n \n@@ -115,6 +121,7 @@ def test_merged_pr_is_completed_and_has_no_review_recommendation(self):\n \n     def test_unresolved_linked_issue_error_is_not_treated_as_closed(self):\n         packet = pr_packet()\n+        packet[\"requirements\"][\"linked_issues\"] = []\n         packet[\"completeness\"][\"linked_issue_errors\"] = [\n             {\"reference\": \"acme/widget#8\", \"url\": \"https://github.com/acme/widget/issues/8\", \"error\": \"HTTP 403\"}\n         ]\n@@ -133,6 +140,28 @@ def test_repeated_input_has_stable_triage_identity(self):\n         self.assertEqual(first[\"triage_id\"], second[\"triage_id\"])\n \n \n+\n+    def test_closed_unmerged_pr_is_distinct_from_merged(self):\n+        packet = pr_packet()\n+        packet[\"pull_request\"].update({\"state\": \"closed\", \"merged\": False, \"draft\": False})\n+        record = build_triage.build_triage_record(packet)\n+        self.assertEqual(record[\"item\"][\"classification\"], \"closed_unmerged\")\n+        self.assertEqual(record[\"recommendations\"], [])\n+\n+    def test_changes_requested_review_is_evidence_linked(self):\n+        packet = pr_packet()\n+        packet[\"discussion\"][\"reviews\"] = [\n+            {\"state\": \"CHANGES_REQUESTED\", \"url\": \"https://github.com/acme/widget/pull/4#pullrequestreview-2\"}\n+        ]\n+        record = build_triage.build_triage_record(packet)\n+        recommendation = next(\n+            x for x in record[\"recommendations\"]\n+            if x[\"action\"] == \"address_requested_review_changes\"\n+        )\n+        evidence_refs = {item[\"ref\"] for item in record[\"evidence\"]}\n+        self.assertTrue(recommendation[\"evidence_refs\"])\n+        self.assertTrue(set(recommendation[\"evidence_refs\"]).issubset(evidence_refs))\n+\n     def test_incomplete_review_collection_does_not_recommend_review(self):\n         packet = pr_packet()\n         packet[\"completeness\"][\"reviews\"] = False"
+      }
+    ],
+    "files_status": null,
+    "reproduced_failure": false,
+    "repaired_tests_passed": false,
+    "causal_repair_verified": false,
+    "reason": "merged_pr_diff_requires_independent_causal_verification"
+  },
+  "observed_repairs": [
+    {
+      "sha": "47ede91a7f61814d8ea8de9d3fc1e7e9269abc6f",
+      "classification": "implementation_defect",
+      "file": "scripts/build_triage.py",
+      "evidence": "Correct explicit closing-reference regular expression; double-escaped regex corrected."
+    },
+    {
+      "sha": "d87f062c1ee35571db4c17cdba73a0151d59408a",
+      "classification": "test_fixture_contract",
+      "file": "tests/test_build_triage.py",
+      "evidence": "Fixture explicitly clears linked_issues to test unresolved error."
+    }
+  ],
+  "validation": {
+    "schema_version": "1.0",
+    "status": "location_evaluated",
+    "accuracy": null,
+    "precision": 0.375,
+    "recall": 0.5,
+    "reason": "causal_explanation_requires_separate_ground_truth",
+    "matches": [
+      {
+        "suspect_sha": "d788d2675a229fc972f9dbfcf7de77535a05564e",
+        "matched_files": [
+          "scripts/build_triage.py"
+        ],
+        "matched_symbols": [
+          {
+            "file": "scripts/build_triage.py",
+            "symbol": "CLOSING_REFERENCE"
+          }
+        ],
+        "location_match": true,
+        "causality": "not_scored"
+      },
+      {
+        "suspect_sha": "6bfd803be963dc62520bbc32eb192886cabd7360",
+        "matched_files": [
+          "scripts/build_triage.py"
+        ],
+        "matched_symbols": [],
+        "location_match": true,
+        "causality": "not_scored"
+      },
+      {
+        "suspect_sha": "b98060bc7106439ab8467f4f138f47662ecb2cb7",
+        "matched_files": [
+          "scripts/build_triage.py"
+        ],
+        "matched_symbols": [],
+        "location_match": true,
+        "causality": "not_scored"
+      },
+      {
+        "suspect_sha": "ef10215a28e6a4f99da719cda0b3ec96120444fa",
+        "matched_files": [],
+        "matched_symbols": [],
+        "location_match": false,
+        "causality": "not_scored"
+      },
+      {
+        "suspect_sha": "09a5a84ace85607655fd259d6200246fe9e97612",
+        "matched_files": [],
+        "matched_symbols": [],
+        "location_match": false,
+        "causality": "not_scored"
+      },
+      {
+        "suspect_sha": "6d17ead92b4d614b8dbed2238d84baffee1c5299",
+        "matched_files": [],
+        "matched_symbols": [],
+        "location_match": false,
+        "causality": "not_scored"
+      },
+      {
+        "suspect_sha": "515f757ceccd95339adef024677cf69c4873f003",
+        "matched_files": [],
+        "matched_symbols": [],
+        "location_match": false,
+        "causality": "not_scored"
+      },
+      {
+        "suspect_sha": "7c6ac7df94e1f00bcaaae03cb3bf7d4e258802d9",
+        "matched_files": [],
+        "matched_symbols": [],
+        "location_match": false,
+        "causality": "not_scored"
+      }
+    ],
+    "limitations": [
+      "Location overlap is not a causal explanation or proof of root cause."
+    ],
+    "repair_sha": "d87f062c1ee35571db4c17cdba73a0151d59408a",
+    "failing_sha": "ef10215a28e6a4f99da719cda0b3ec96120444fa"
+  },
+  "limitations": [
+    "Location metrics compare ranked historical suspects to files changed by two isolated fixes; they do not measure causal explanation accuracy.",
+    "One repair corrects the test fixture contract, not production code."
+  ],
+  "causal_replay": {
+    "baseline": "2 failed",
+    "regex_fix_only": "1 passed, 1 failed",
+    "regex_plus_fixture_fix": "2 passed",
+    "test_scope": "two historically failing tests",
+    "isolated_worktree": "/tmp/ailab-pr56-causal"
+  },
+  "verified_repair": {
+    "failing_sha": "ef10215a28e6a4f99da719cda0b3ec96120444fa",
+    "repaired_sha": "d87f062c1ee35571db4c17cdba73a0151d59408a",
     "failing_test_ids": [
       "tests/test_build_triage.py::BuildTriageTests::test_issue_closing_reference_is_preserved_but_not_resolved",
       "tests/test_build_triage.py::BuildTriageTests::test_unresolved_linked_issue_error_is_not_treated_as_closed"
     ],
     "reproduced_failure": true,
     "repaired_tests_passed": true,
-    "causal_repair_verified": false,
+    "causal_repair_verified": true,
     "changed_files": [
       {
-        "filename": "scripts/build_triage.py"
+        "filename": "scripts/build_triage.py",
+        "changed_symbols": [
+          "CLOSING_REFERENCE"
+        ]
+      },
+      {
+        "filename": "tests/test_build_triage.py"
       }
-    ],
-    "provenance": {
-      "original_run": 48684049196,
-      "replay_run": 50413242710,
-      "repair_commit": "a8815f8dfd7680abf259b0288893916e36ae79c4",
-      "comparison_status": "diverged",
-      "note": "Repaired tests passed in replay; no isolated causal repair proof. Original and merged branches diverged."
-    }
-  },
-  "validation": {
-    "schema_version": "1.0",
-    "status": "unverified",
-    "accuracy": null,
-    "precision": null,
-    "recall": null,
-    "reason": "repair_causality_not_verified",
-    "matches": [],
-    "limitations": [
-      "Location overlap is not a causal explanation or proof of root cause."
     ]
   }
 }

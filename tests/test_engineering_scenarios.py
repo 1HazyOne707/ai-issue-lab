@@ -43,6 +43,8 @@ class EngineeringScenarioTests(unittest.TestCase):
                 if artifact_access_error:
                     raise watch_repositories.GitHubAPIError("HTTP 403: runtime artifacts unavailable")
                 return {"total_count": 0, "artifacts": []}
+            if path.endswith("/pulls"):
+                return []
             if path.endswith("/actions/workflows/9/runs"):
                 return {"total_count": 1, "workflow_runs": [previous_run]}
             if "/compare/" in path:

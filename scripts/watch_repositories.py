@@ -1558,6 +1558,39 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
                     full_name, token, str(run["head_sha"]), str(later[0]["head_sha"]),
                 )
             incident["repair_discovery"] = discover_repair_candidate(run, later, comparison)
+            if incident["repair_discovery"].get("status") == "not_found":
+                try:
+                    from .repair_discovery import discover_merged_pr_repair
+                except ImportError:
+                    from repair_discovery import discover_merged_pr_repair
+                prs = request_json(
+                    f"/repos/{full_name}/pulls", token,
+                    {"state": "closed", "sort": "updated", "direction": "desc", "per_page": 50},
+                )
+                if not isinstance(prs, list):
+                    raise GitHubAPIError("merged PR discovery expected an array")
+                merged = [pr for pr in prs if isinstance(pr, dict) and pr.get("merged_at")][:20]
+                by_pr: dict[int, list[dict[str, Any]]] = {}
+                diffs: dict[int, dict[str, Any]] = {}
+                for pr in merged:
+                    number = pr.get("number")
+                    if not isinstance(number, int):
+                        continue
+                    commits = request_json(
+                        f"/repos/{full_name}/pulls/{number}/commits", token,
+                        {"per_page": PAGE_SIZE},
+                    )
+                    if not isinstance(commits, list) or len(commits) >= PAGE_SIZE:
+                        continue  # Cannot establish complete ancestry.
+                    by_pr[number] = commits
+                    shas = [c.get("sha") for c in commits if isinstance(c, dict)]
+                    if run["head_sha"] in shas and shas.index(run["head_sha"]) < len(shas) - 1:
+                        diffs[number] = fetch_commit_comparison(
+                            full_name, token, str(run["head_sha"]), str(shas[-1]),
+                        )
+                incident["repair_discovery"] = discover_merged_pr_repair(
+                    str(run["head_sha"]), merged, by_pr, diffs,
+                )
         except GitHubAPIError as exc:
             incident["repair_discovery"] = {"status": "failed", "error": str(exc)}
     else:

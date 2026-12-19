@@ -49,3 +49,43 @@ def discover_repair_candidate(failed_run: dict[str, Any], later_runs: list[dict[
         "causal_repair_verified": False,
         "reason": "subsequent_green_run_is_not_proof_of_repair",
     }
+
+
+def discover_merged_pr_repair(failed_sha: str, pull_requests: list[dict[str, Any]],
+                              commits_by_pr: dict[int, list[dict[str, Any]]],
+                              comparisons_by_pr: dict[int, dict[str, Any]]) -> dict[str, Any]:
+    """Find a merged PR containing the failed SHA and a later head.
+
+    Require ancestry from failed SHA to repaired head; never use a divergent
+    merge commit diff as proof of the actual repair.
+    """
+    for pr in pull_requests:
+        if not isinstance(pr, dict) or not pr.get("merged_at"):
+            continue
+        number = pr.get("number")
+        if not isinstance(number, int):
+            continue
+        commits = commits_by_pr.get(number, [])
+        shas = [c.get("sha") for c in commits if isinstance(c, dict)]
+        if failed_sha not in shas or shas.index(failed_sha) >= len(shas) - 1:
+            continue
+        comparison = comparisons_by_pr.get(number)
+        if not isinstance(comparison, dict):
+            continue
+        if (comparison.get("base_sha") != failed_sha or
+            comparison.get("head_sha") != shas[-1] or
+            comparison.get("behind_by") != 0 or
+            comparison.get("status") not in ("ahead", "identical")):
+            continue
+        return {
+            "status": "candidate_only", "source": "merged_pr_ancestry",
+            "pr_number": number, "pr_url": pr.get("html_url"),
+            "failing_sha": failed_sha, "candidate_sha": shas[-1],
+            "merged_at": pr["merged_at"],
+            "changed_files": comparison.get("files", []),
+            "files_status": comparison.get("files_status"),
+            "reproduced_failure": False, "repaired_tests_passed": False,
+            "causal_repair_verified": False,
+            "reason": "merged_pr_diff_requires_independent_causal_verification",
+        }
+    return {"status": "not_found", "reason": "no_merged_pr_descendant_with_verified_ancestry"}
