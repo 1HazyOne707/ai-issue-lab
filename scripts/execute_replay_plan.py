@@ -3,19 +3,21 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-from scripts.diagnose_regression import diagnose, _read
+from scripts.diagnose_regression import diagnose, _read, _read_context
 
 def execute(plan, snapshots):
     if plan.get("status") != "ready_for_isolated_replay":
         raise ValueError("replay plan not ready")
     for label in ("failed", "repaired"):
-        for path in plan["source_files"] + plan["test_files"]:
-            data = _read(snapshots / label, path)
+        for path in plan["source_files"] + plan["test_files"] + plan.get("context_files", []):
+            reader = _read_context if path in plan.get("context_files", []) else _read
+            data = reader(snapshots / label, path)
             sha = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
             if sha != plan["staged_blobs"][label][path]:
                 raise ValueError("snapshot blob does not match staged plan")
     report = diagnose(snapshots / "failed", snapshots / "repaired",
-                      plan["source_files"], plan["test_files"], plan["cases"])
+                      plan["source_files"], plan["test_files"], plan["cases"],
+                      context_files=plan.get("context_files"))
     report["replay_plan"] = plan
     return report
 

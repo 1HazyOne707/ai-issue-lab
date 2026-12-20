@@ -14,6 +14,11 @@ from urllib.parse import quote
 _SHA = re.compile(r"[0-9a-f]{40}")
 _HEADER = re.compile(r"^(?:FAIL|ERROR): (\w+) \(([\w.]+)\)$")
 _EXCEPTION = re.compile(r"^(?:[\w.]+\.)?([\w]+(?:Error|Exception)): (.+)$")
+_STAMP = re.compile(r"^(\d{4}-\d\d-\d\dT[\d:.]+Z)\s+(.*)$")
+_MISSING_MODULE = re.compile(r"No module named ['\"]?([A-Za-z_]\w*(?:\.\w+)*)")
+_INSTALL = re.compile(r"^\+\s*run:\s*python(?:3)? -m pip install -r ([\w./-]+)\s*$")
+_MAX_CONTEXT_FILES = 200
+_MAX_CONTEXT_BYTES = 10 * 1024 * 1024
 
 def _time(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -61,8 +66,108 @@ def failure_signatures(raw):
     return {key: next(iter(values)) for key, values in result.items() if len(values) == 1}
 
 def _safe_path(path):
+    return _safe_context_path(path) and path.endswith(".py")
+
+def _safe_context_path(path):
+    if not isinstance(path, str) or not path or "\\" in path or "\0" in path:
+        return False
     p = PurePosixPath(path)
-    return path == str(p) and path.endswith(".py") and not p.is_absolute() and ".." not in p.parts
+    return path == str(p) and not p.is_absolute() and not {"..", ".git"} & set(p.parts) and path != "."
+
+def _failure_clock(raw, signature):
+    # Use only a unique timestamp of the recorded exception; never invent a clock.
+    matches = set()
+    for line in raw.decode("utf-8-sig", errors="replace").splitlines():
+        stamped = _STAMP.fullmatch(re.sub(r"\x1b\[[0-9;]*m", "", line))
+        if stamped and stamped.group(2).strip() == signature:
+            matches.add(stamped.group(1))
+    return next(iter(matches)) if len(matches) == 1 else None
+
+def _unchanged_context(root, failed_tree, repaired_tree, changed, token, request_json):
+    """Bounded complete regular-file context for a test-only intervention."""
+    snapshots = []
+    for sha in (failed_tree, repaired_tree):
+        payload = request_json(f"{root}/git/trees/{sha}", token, {"recursive": "1"})
+        entries = payload.get("tree")
+        if payload.get("truncated") or not isinstance(entries, list):
+            return None
+        records = {}
+        for item in entries:
+            if item.get("type") == "tree":
+                continue
+            path = item.get("path")
+            if (item.get("type") != "blob" or item.get("mode") not in {"100644", "100755"}
+                    or not _safe_context_path(path) or path in records
+                    or not isinstance(item.get("size"), int) or not 0 <= item["size"] <= 512 * 1024
+                    or not isinstance(item.get("sha"), str) or not _SHA.fullmatch(item["sha"])):
+                return None
+            records[path] = (item["sha"], item["size"])
+        if len(records) > _MAX_CONTEXT_FILES or sum(x[1] for x in records.values()) > _MAX_CONTEXT_BYTES:
+            return None
+        snapshots.append(records)
+    old, new = snapshots
+    if set(old) != set(new) or not changed <= set(old):
+        return None
+    if {p for p in old if old[p] != new[p]} != changed:
+        return None
+    return sorted(set(old) - changed)
+
+def _dependency_diagnosis(run, cases, files, success_raw, redact):
+    """Corroborate a missing import with a changed install step and actual green log.
+
+    This is evidence-linked diagnosis, not an isolated causal replay or permission
+    to execute any workflow command.
+    """
+    if any(not isinstance(f.get("filename"), str) or not _safe_context_path(f["filename"])
+           or f.get("status") not in {"added", "modified"} for f in files):
+        return None
+    if any(_safe_path(f["filename"]) for f in files):
+        return None
+    workflow = run.get("path")
+    if not isinstance(workflow, str) or not workflow.startswith(".github/workflows/"):
+        return None
+    workflow_changes = [f for f in files if f["filename"] == workflow and f.get("status") == "modified"]
+    if len(workflow_changes) != 1:
+        return None
+    added = (workflow_changes[0].get("patch") or "").splitlines()
+    installs = [m.group(1) for line in added if (m := _INSTALL.fullmatch(line))]
+    confirmed = []
+    success_lines = _lines(success_raw)
+    for case in cases:
+        missing = set(_MISSING_MODULE.findall(case["expected_signature"]))
+        if len(missing) != 1:
+            return None
+        module = next(iter(missing))
+        # Import and distribution names are not generally interchangeable:
+        # accept only an exact simple-name match in a requirements addition.
+        if "." in module:
+            return None
+        matches = []
+        for requirements in installs:
+            if not _safe_context_path(requirements) or not requirements.endswith(".txt"):
+                continue
+            for f in files:
+                if f["filename"] != requirements:
+                    continue
+                requirement_lines = [line[1:].strip() for line in (f.get("patch") or "").splitlines()
+                                     if line.startswith("+") and not line.startswith("+++")]
+                if not any(re.fullmatch(re.escape(module) + r"(?:[<>=!~].*)?", line, re.I)
+                           for line in requirement_lines):
+                    continue
+                command = f"python -m pip install -r {requirements}"
+                if not any(line == command or line == f"python3 -m pip install -r {requirements}"
+                           for line in success_lines):
+                    continue
+                installed = [line for line in success_lines if line.startswith("Successfully installed ")
+                             and re.search(r"(?:^|\s)" + re.escape(module) + r"-\d[^\s]*", line, re.I)]
+                if len(installed) != 1 or redact(installed[0]) != installed[0]:
+                    continue
+                matches.append({"module": module, "workflow_file": workflow, "requirements_file": requirements,
+                                "observed_install_command": command, "successful_install": installed[0]})
+        if len(matches) != 1:
+            return None
+        confirmed.append({**case, **matches[0], "diagnosis": "missing_dependency_installation_supported"})
+    return confirmed
 
 def _is_test(path):
     p = PurePosixPath(path)
@@ -130,8 +235,7 @@ def select_replay(repository, token, run, incident, request_json, fetch_jobs, re
         files = comparison.get("files")
         if not isinstance(files, list) or not files or len(files) >= 300:
             return stop("forward_diff_unavailable_or_incomplete")
-        if not all(f.get("status") == "modified" and isinstance(f.get("filename"), str)
-                   and _safe_path(f["filename"]) for f in files):
+        if not all(isinstance(f, dict) for f in files):
             return stop("unsupported_forward_diff")
         later_jobs = [j for j in fetch_jobs(repository, candidate["id"], token)
                       if j.get("name") == job.get("name") and j.get("conclusion") == "success"]
@@ -143,21 +247,39 @@ def select_replay(repository, token, run, incident, request_json, fetch_jobs, re
         repaired_tree = tree(repaired)
         if not actual_success or not repaired_tree or tree(actual_success) != repaired_tree:
             continue
-        changed = {f["filename"] for f in files}
-        tests = sorted({c["test_file"] for c in cases} | {p for p in changed if _is_test(p)})
-        sources = sorted(changed - set(tests))
-        if not sources:
-            return stop("no_changed_implementation_files")
-        return {**result, "status": "ready_for_isolated_replay",
+        provenance = {
                 "failed_head_sha": failed, "failed_tested_sha": actual_failed,
                 "failed_tree_sha": failed_tree, "failed_job_id": job["job_id"],
                 "failed_run_attempt": run.get("run_attempt"),
                 "repaired_head_sha": repaired, "repaired_tested_sha": actual_success,
                 "repaired_tree_sha": repaired_tree, "repaired_run_id": candidate["id"],
                 "repaired_run_attempt": candidate.get("run_attempt"), "repaired_job_id": success_job["id"],
-                "selection_basis": "earliest qualifying later successful descendant on same workflow, branch and event; matching job and checkout trees",
+                "selection_basis": "earliest qualifying later successful descendant on same workflow, branch and event; matching job and checkout trees"}
+        if not all(f.get("status") == "modified" and _safe_path(f.get("filename")) for f in files):
+            diagnosis = _dependency_diagnosis(run, cases, files, success_raw, redact)
+            if diagnosis:
+                return {**result, **provenance, "status": "dependency_failure_supported",
+                        "cases": diagnosis, "causal_replay": "not_executed",
+                        "limitations": ["The missing import, changed installation step and green job corroborate the diagnosis; no isolated dependency intervention was executed."]}
+            return stop("unsupported_forward_diff")
+        changed = {f["filename"] for f in files}
+        tests = sorted({c["test_file"] for c in cases} | {p for p in changed if _is_test(p)})
+        sources = sorted(changed - set(tests))
+        context = []
+        if not sources:
+            context = _unchanged_context(root, failed_tree, repaired_tree, changed, token, request_json)
+            if context is None:
+                return stop("unchanged_context_unavailable")
+            context = sorted(set(context) - set(tests))
+            for case in cases:
+                clock = _failure_clock(raw, case["expected_signature"])
+                if clock:
+                    case["historical_clock"] = clock
+        return {**result, **provenance, "status": "ready_for_isolated_replay",
+                "context_files": context,
                 "source_files": sources, "test_files": tests, "cases": cases,
-                "limitations": ["Selected files are not a complete dependency closure.",
+                "limitations": [("Complete bounded tracked-file context is unchanged between snapshots." if context
+                                 else "Selected files are not a complete dependency closure."),
                     "A successful workflow is a candidate, not proof of repair.",
                     "Only trusted isolated runners may execute this plan."]}
     return stop("awaiting_later_success")
@@ -170,8 +292,9 @@ def stage_snapshots(plan, destination, token, request_json):
     for label, key in (("failed", "failed_head_sha"), ("repaired", "repaired_head_sha")):
         staged[label] = {}
         revision = plan[key]
-        for relative in plan["source_files"] + plan["test_files"]:
-            if not _safe_path(relative):
+        total = 0
+        for relative in plan["source_files"] + plan["test_files"] + plan.get("context_files", []):
+            if not _safe_context_path(relative):
                 raise ValueError("invalid snapshot path")
             payload = request_json(f"/repos/{plan['repository']}/contents/{quote(relative, safe='/')}",
                                    token, {"ref": revision})
@@ -180,6 +303,9 @@ def stage_snapshots(plan, destination, token, request_json):
             data = base64.b64decode("".join(payload["content"].split()), validate=True)
             if len(data) > 512 * 1024:
                 raise ValueError("snapshot too large")
+            total += len(data)
+            if total > _MAX_CONTEXT_BYTES:
+                raise ValueError("snapshot exceeds total byte limit")
             digest = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
             if digest != payload.get("sha"):
                 raise ValueError("snapshot Git blob hash mismatch")
