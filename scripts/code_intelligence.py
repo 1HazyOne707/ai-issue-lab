@@ -416,3 +416,335 @@ def extract_python_fixture_contexts(
         "autouse_fixtures": autouse_names, "unresolved_fixtures": unresolved,
         "source_errors": source_errors,
     }
+
+
+def trace_test_to_source(
+    test_source: str, test_name: str, implementation_source: str, module_name: str,
+    failure_line: int | None = None,
+) -> dict[str, Any]:
+    """Trace a test assertion through imported module calls to source dependencies.
+
+    The trace is conservative static evidence: it follows direct named calls in one
+    module and links asserted output fields to reachable producer loops and their
+    input dependencies. It does not execute tests or infer arbitrary runtime data flow.
+    """
+    result: dict[str, Any] = {
+        "status": "unresolved", "test_name": test_name, "module_name": module_name,
+        "execution": "not_executed", "asserted_fields": [],
+        "entrypoints": [], "reachable_functions": [],
+        "output_functions": [], "source_symbols": [],
+        "asserted_names": [], "monkeypatched_targets": [],
+        "observed_calls": [], "unmatched_monkeypatch_targets": [],
+        "failure_site": None,
+    }
+    if any(not isinstance(value, str) or not value or len(value) > 512 * 1024
+           for value in (test_source, implementation_source, test_name, module_name)):
+        return {**result, "status": "invalid_or_oversized_input"}
+    try:
+        test_tree = ast.parse(test_source)
+        implementation_tree = ast.parse(implementation_source)
+    except SyntaxError as exc:
+        return {**result, "status": "source_parse_error", "error": exc.msg}
+
+    test_function = next((node for node in ast.walk(test_tree)
+                          if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                          and node.name == test_name), None)
+    if test_function is None:
+        return {**result, "status": "test_function_not_found"}
+
+    module_aliases: set[str] = set()
+    for node in ast.walk(test_tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == module_name:
+                    module_aliases.add(alias.asname or alias.name.split(".")[-1])
+        elif isinstance(node, ast.ImportFrom):
+            if (node.module == module_name or (node.module and node.module.endswith("." + module_name))
+                    or (module_name.isidentifier() and any(alias.name == module_name for alias in node.names))):
+                for alias in node.names:
+                    if alias.name == module_name or node.module == module_name or (node.module and node.module.endswith("." + module_name)):
+                        module_aliases.add(alias.asname or alias.name)
+    if not module_aliases:
+        return {**result, "status": "implementation_module_not_imported"}
+
+    asserted_fields: set[str] = set()
+    asserted_names: set[str] = set()
+    input_fields: set[str] = set()
+    monkeypatched_targets: set[str] = set()
+    for node in ast.walk(test_function):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr == "setattr" and len(node.args) >= 2:
+            target_object, target_name = node.args[:2]
+            if (isinstance(target_object, ast.Name) and target_object.id in module_aliases
+                    and isinstance(target_name, ast.Constant) and isinstance(target_name.value, str)):
+                monkeypatched_targets.add(target_name.value)
+    for node in ast.walk(test_function):
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                for child in ast.walk(target):
+                    if isinstance(child, ast.Subscript) and isinstance(child.slice, ast.Constant) and isinstance(child.slice.value, str):
+                        input_fields.add(child.slice.value)
+    def collect_assertion_targets(expression: ast.AST) -> None:
+        for child in ast.walk(expression):
+            if isinstance(child, ast.Name):
+                asserted_names.add(child.id)
+            elif isinstance(child, ast.Subscript) and isinstance(child.slice, ast.Constant):
+                if isinstance(child.slice.value, str):
+                    asserted_fields.add(child.slice.value)
+
+    for node in ast.walk(test_function):
+        if isinstance(node, ast.Assert):
+            collect_assertion_targets(node.test)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr in {"assertEqual", "assertIs", "assertTrue", "assertFalse", "assertIn", "assertIsNone", "assertIsNotNone"}:
+                for argument in node.args[:2]:
+                    collect_assertion_targets(argument)
+
+    entrypoints: set[str] = set()
+    for node in ast.walk(test_function):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if isinstance(node.func.value, ast.Name) and node.func.value.id in module_aliases:
+            entrypoints.add(node.func.attr)
+    functions = {node.name: node for node in ast.walk(implementation_tree)
+                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    entrypoints &= set(functions)
+    if not entrypoints:
+        return {**result, "status": "implementation_entrypoint_not_found",
+                "asserted_fields": sorted(asserted_fields)}
+
+    # Infer simple dispatcher branches from helper functions called by the test
+    # (for example issue_report() versus pr_packet()). This avoids treating both
+    # branches of a dispatcher as equally relevant when the test input identifies one.
+    helper_shapes: set[str] = set()
+    test_helpers = {node.name: node for node in test_tree.body
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    for child in ast.walk(test_function):
+        if not isinstance(child, ast.Call) or not isinstance(child.func, ast.Name):
+            continue
+        helper = test_helpers.get(child.func.id)
+        if helper is None:
+            continue
+        helper_dicts: dict[str, ast.Dict] = {}
+        for statement in ast.walk(helper):
+            if isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Dict):
+                for target in statement.targets:
+                    if isinstance(target, ast.Name):
+                        helper_dicts[target.id] = statement.value
+            elif isinstance(statement, ast.Return) and isinstance(statement.value, ast.Dict):
+                helper_dicts["<return>"] = statement.value
+        for returned in (item for item in ast.walk(helper) if isinstance(item, ast.Return)):
+            value = returned.value
+            mapping = value if isinstance(value, ast.Dict) else helper_dicts.get(value.id) if isinstance(value, ast.Name) else None
+            if isinstance(mapping, ast.Dict):
+                helper_shapes.update(key.value for key in mapping.keys
+                                     if isinstance(key, ast.Constant) and isinstance(key.value, str))
+    selected_branch = "_issue_triage" if "issue" in helper_shapes else (
+        "_pr_triage" if "packet_type" in helper_shapes else None
+    )
+
+    call_edges: dict[str, set[str]] = {}
+    for name, node in functions.items():
+        call_edges[name] = {
+            child.func.id for child in ast.walk(node)
+            if isinstance(child, ast.Call) and isinstance(child.func, ast.Name)
+            and child.func.id in functions
+        }
+    reachable: set[str] = set()
+    pending = list(entrypoints)
+    while pending and len(reachable) < 100:
+        name = pending.pop()
+        if name in reachable:
+            continue
+        reachable.add(name)
+        pending.extend(call_edges.get(name, set()) - reachable)
+    if selected_branch and selected_branch in reachable:
+        reachable = (reachable - {"_issue_triage", "_pr_triage"}) | {selected_branch}
+        # Retain only helpers reachable from the selected branch, plus entrypoints.
+        branch_reachable: set[str] = set(entrypoints)
+        branch_pending = [selected_branch]
+        while branch_pending and len(branch_reachable) < 100:
+            name = branch_pending.pop()
+            if name in branch_reachable:
+                continue
+            branch_reachable.add(name)
+            branch_pending.extend(call_edges.get(name, set()) - branch_reachable)
+        reachable = branch_reachable
+
+    output_functions: set[str] = set()
+    source_symbols: set[str] = set()
+    source_symbol_lines: dict[str, set[int]] = {}
+    global_constants: set[str] = set()
+    global_constant_lines: dict[str, set[int]] = {}
+    for node in implementation_tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                for child in ast.walk(target):
+                    if isinstance(child, ast.Name) and child.id.isupper():
+                        global_constants.add(child.id)
+                        global_constant_lines.setdefault(child.id, set()).update(
+                            range(node.lineno, (node.end_lineno or node.lineno) + 1)
+                        )
+
+    for name in reachable:
+        node = functions[name]
+        identifiers = {child.id for child in ast.walk(node) if isinstance(child, ast.Name)}
+        local_bindings = {child.id for child in ast.walk(node)
+                          if isinstance(child, ast.Name) and isinstance(child.ctx, (ast.Store, ast.Param))}
+        parameter_names = {argument.arg for argument in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)}
+        string_fields = {child.value for child in ast.walk(node)
+                         if isinstance(child, ast.Constant) and isinstance(child.value, str)}
+        produced_fields = asserted_fields & (local_bindings | string_fields)
+        if not produced_fields or produced_fields & parameter_names:
+            continue
+        output_functions.add(name)
+        # Link test-mutated input fields to local variables, then retain only
+        # those variables used by loops that append/assign the asserted output.
+        input_dependencies: set[str] = set()
+        for statement in ast.walk(node):
+            if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
+                continue
+            value_fields = {child.value for child in ast.walk(statement.value)
+                            if isinstance(child, ast.Constant) and isinstance(child.value, str)}
+            if not (input_fields & value_fields):
+                continue
+            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+            input_dependencies.update(child.id for target in targets for child in ast.walk(target)
+                                      if isinstance(child, ast.Name))
+        output_loop_names: set[str] = set()
+        for statement in ast.walk(node):
+            if not isinstance(statement, (ast.For, ast.AsyncFor)):
+                continue
+            writes_output = any(
+                isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute)
+                and child.func.attr in {"append", "extend", "update"}
+                and isinstance(child.func.value, ast.Name) and child.func.value.id in produced_fields
+                for child in ast.walk(statement)
+            ) or any(
+                isinstance(child, ast.Subscript) and isinstance(child.ctx, ast.Store)
+                and isinstance(child.value, ast.Name) and child.value.id in produced_fields
+                for child in ast.walk(statement)
+            )
+            if writes_output:
+                output_loop_names.update(child.id for child in ast.walk(statement.iter) if isinstance(child, ast.Name))
+        relevant_globals = identifiers & global_constants & output_loop_names
+        relevant_inputs = input_dependencies & output_loop_names
+        source_symbols.update(relevant_globals | relevant_inputs)
+        for symbol in relevant_globals:
+            source_symbol_lines.setdefault(symbol, set()).update(global_constant_lines.get(symbol, set()))
+        for statement in ast.walk(node):
+            if isinstance(statement, (ast.Assign, ast.AnnAssign)):
+                targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+                assigned = {child.id for target in targets for child in ast.walk(target) if isinstance(child, ast.Name)}
+                if assigned & relevant_inputs:
+                    source_fields = {child.value for child in ast.walk(statement.value)
+                                     if isinstance(child, ast.Constant) and isinstance(child.value, str)}
+                    if input_fields & source_fields:
+                        for symbol in assigned & relevant_inputs:
+                            source_symbol_lines.setdefault(symbol, set()).update(
+                                range(statement.lineno, (statement.end_lineno or statement.lineno) + 1)
+                            )
+            elif isinstance(statement, (ast.For, ast.AsyncFor)):
+                writes_output = any(
+                    isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute)
+                    and child.func.attr in {"append", "extend", "update"}
+                    and isinstance(child.func.value, ast.Name) and child.func.value.id in produced_fields
+                    for child in ast.walk(statement)
+                ) or any(
+                    isinstance(child, ast.Subscript) and isinstance(child.ctx, ast.Store)
+                    and isinstance(child.value, ast.Name) and child.value.id in produced_fields
+                    for child in ast.walk(statement)
+                )
+                if writes_output:
+                    iterator_names = {child.id for child in ast.walk(statement.iter) if isinstance(child, ast.Name)}
+                    for symbol in iterator_names & (relevant_globals | relevant_inputs):
+                        source_symbol_lines.setdefault(symbol, set()).update(
+                            range(statement.lineno, (statement.end_lineno or statement.lineno) + 1)
+                        )
+
+    observed_calls = {
+        child.func.id if isinstance(child.func, ast.Name) else child.func.attr
+        for name in reachable for child in ast.walk(functions[name])
+        if isinstance(child, ast.Call) and isinstance(child.func, (ast.Name, ast.Attribute))
+    }
+    unmatched_monkeypatch_targets = monkeypatched_targets - observed_calls
+    failure_site = None
+    if isinstance(failure_line, int) and failure_line > 0:
+        containing = [node for node in ast.walk(implementation_tree)
+                      if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                      and node.lineno <= failure_line <= (node.end_lineno or node.lineno)]
+        containing.sort(key=lambda node: (node.lineno, -(node.end_lineno or node.lineno)))
+        if containing:
+            scope = containing[-1]
+            line_names = sorted({child.id for child in ast.walk(scope)
+                                 if isinstance(child, ast.Name) and child.lineno == failure_line})
+            line_attributes = sorted({
+                ast.unparse(child) for child in ast.walk(scope)
+                if isinstance(child, ast.Attribute) and child.lineno == failure_line
+            })
+            callers = sorted({name for name in reachable
+                              if any(isinstance(child, ast.Call)
+                                     and isinstance(child.func, ast.Name)
+                                     and child.func.id == scope.name
+                                     for child in ast.walk(functions[name]))})
+            argument_bindings = []
+            for caller_name in callers:
+                for call in (child for child in ast.walk(functions[caller_name])
+                             if isinstance(child, ast.Call) and isinstance(child.func, ast.Name)
+                             and child.func.id == scope.name):
+                    parameters = [arg.arg for arg in (*scope.args.posonlyargs, *scope.args.args)]
+                    for keyword in call.keywords:
+                        if keyword.arg in parameters:
+                            argument_bindings.append({"parameter": keyword.arg,
+                                                      "test_expression": ast.unparse(keyword.value),
+                                                      "caller": caller_name})
+                    positional = parameters[-len(call.args):] if call.args else []
+                    for parameter, value in zip(positional, call.args):
+                        argument_bindings.append({"parameter": parameter,
+                                                  "test_expression": ast.unparse(value),
+                                                  "caller": caller_name})
+            for call in (child for child in ast.walk(test_function)
+                         if isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute)
+                         and isinstance(child.func.value, ast.Name)
+                         and child.func.value.id in module_aliases
+                         and child.func.attr in entrypoints):
+                for keyword in call.keywords:
+                    if keyword.arg in line_names and not any(
+                        item["parameter"] == keyword.arg for item in argument_bindings
+                    ):
+                        argument_bindings.append({"parameter": keyword.arg,
+                                                  "test_expression": ast.unparse(keyword.value),
+                                                  "caller": call.func.attr,
+                                                  "binding_scope": "test_entrypoint_argument"})
+            failure_site = {"function": scope.name, "line": failure_line,
+                            "line_symbols": line_names, "line_attributes": line_attributes,
+                            "reachable_callers": callers,
+                            "argument_bindings": argument_bindings}
+    status = "traced" if output_functions and source_symbols else (
+        "partial_trace" if output_functions or failure_site or unmatched_monkeypatch_targets
+        else "output_field_not_found_in_reachable_functions"
+    )
+    return {
+        **result, "status": status, "asserted_fields": sorted(asserted_fields),
+        "asserted_names": sorted(asserted_names),
+        "monkeypatched_targets": sorted(monkeypatched_targets),
+        "observed_calls": sorted(observed_calls),
+        "unmatched_monkeypatch_targets": sorted(unmatched_monkeypatch_targets),
+        "failure_site": failure_site,
+        "entrypoints": sorted(entrypoints), "reachable_functions": sorted(reachable),
+        "output_functions": sorted(output_functions), "source_symbols": sorted(source_symbols),
+        "input_shape_hints": sorted(helper_shapes), "input_fields": sorted(input_fields),
+        "source_symbol_lines": {key: sorted(value) for key, value in sorted(source_symbol_lines.items())},
+        "selected_dispatch_branch": selected_branch,
+        "basis": "test assertion field -> directly imported implementation entrypoint -> optional test-helper input shape -> bounded same-module call graph -> reachable function identifiers/global bindings",
+        "limitations": [
+            "Static name/call analysis only; no test or application code is executed.",
+            "Only direct named calls within the implementation module are followed.",
+            "A reachable function mentioning an asserted field is a candidate data producer, not proven runtime data flow.",
+            "Dynamic dispatch, reflection, callbacks, cross-module calls, and alias-heavy data flow are not resolved.",
+            "Monkeypatch target mismatches are static call-name comparisons, not proof that a callback would execute.",
+        ],
+    }

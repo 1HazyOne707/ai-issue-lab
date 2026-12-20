@@ -97,6 +97,10 @@ For a failed Actions run, the watcher now attempts to:
 5. Parse referenced Python source with the standard-library AST to report enclosing classes/functions, imports, and calls in the innermost scope. Parsing is syntax-only; target code is never imported or executed.
 6. Search the failed commit's repository tree for Python test files matching changed module filenames, and list those candidates without executing them.
 
+### Test-to-source failure tracing
+
+For failed pytest node IDs present in collected logs, the watcher retrieves the test and traceback-referenced implementation source at the exact failed commit. It statically compares ordinary pytest assertions and `monkeypatch.setattr` targets with reachable same-module calls, and records the traceback failure site's attribute access and visible entrypoint argument bindings. This can expose a test double that does not intercept the called helper and the object passed to the failing function. The trace is static evidence only: it does not execute repository code or establish runtime causation. Missing test/source context and unsupported paths remain explicit.
+
 This is evidence collection and deterministic Python source inspection, not an autonomous repair agent. Further capabilities must be built as independently validated deterministic skills using inspectable source, tests, runtime evidence, explicit rules, and structured knowledge. No LLM, chatbot, model provider, or model-backed reasoning service is part of the architecture. The watcher records unavailable or partial evidence instead of treating it as a diagnosis.
 
 ## Run an issue analysis
