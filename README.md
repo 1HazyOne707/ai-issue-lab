@@ -32,6 +32,12 @@ The watcher stores per-repository checkpoints and event-deduplication keys on th
 
 This repository is public, so the hosted watcher deliberately excludes private repositories: reports can contain issue titles, comments, and review text, and must not publish private project content as public workflow artifacts. Private-repository activity is not included in public workflow artifacts.
 
+### CI failure evidence
+
+The CI Failure Evidence workflow can be manually dispatched on `main` with a workflow-run ID from this repository. It runs the full test suite first, then collects failed-job metadata and bounded, redacted log excerpts into JSON/Markdown artifacts. Evidence completeness and missing logs are explicit; the packet does not diagnose causes, execute the failed workflow, send notifications, or modify issues/PRs.
+
+See [the CI failure evidence contract](docs/ci-failure-evidence.md) for limits, provenance, redaction, and the manual workflow procedure.
+
 ### Local checkout audit
 
 `scripts/audit_local_checkouts.py` is a read-only Mac-side companion for local repository freshness. It discovers all non-fork repositories owned by the authenticated `gh` account, then reports checkout presence, branch and HEAD, upstream tracking state, working-tree change counts, and comparisons against remote default/same-name branches using local Git objects or GitHub's read-only compare API.
