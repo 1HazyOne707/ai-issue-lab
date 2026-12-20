@@ -30,7 +30,7 @@ if __package__:
         analyze_python_source, changed_python_symbols, extract_python_fixture_contexts,
         extract_python_symbol_contexts, trace_test_to_source,
     )
-    from .replay_planning import select_replay
+    from .replay_planning import collect_failed_investigation, select_replay
     from .runtime_evidence import ARTIFACT_NAME_PREFIX, parse_runtime_trace_archives
     from .evidence import build_incident_findings
     from .attribution import rank_regression_candidates
@@ -39,7 +39,7 @@ else:
         analyze_python_source, changed_python_symbols, extract_python_fixture_contexts,
         extract_python_symbol_contexts, trace_test_to_source,
     )
-    from replay_planning import select_replay
+    from replay_planning import collect_failed_investigation, select_replay
     from runtime_evidence import ARTIFACT_NAME_PREFIX, parse_runtime_trace_archives
     from evidence import build_incident_findings
     from attribution import rank_regression_candidates
@@ -1526,10 +1526,19 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
         incident["comparison_status"] = "failed"
         incident["commit_comparison_status"] = "not_attempted"
         incident["evidence_errors"].append(f"previous successful run comparison: {exc}")
+    failure_context = None
+    try:
+        failure_context = collect_failed_investigation(
+            full_name, token, run, incident, request_json, request_bytes, redact_sensitive_text)
+        incident["failed_investigation_plan"] = failure_context[0]
+    except (GitHubAPIError, ValueError, TypeError, KeyError, OSError) as exc:
+        incident["failed_investigation_plan"] = {
+            "status": "planning_unavailable", "execution": "not_executed",
+            "reason": redact_sensitive_text(str(exc))}
     try:
         incident["replay_plan"] = select_replay(
             full_name, token, run, incident, request_json, fetch_workflow_jobs,
-            request_bytes, redact_sensitive_text,
+            request_bytes, redact_sensitive_text, failure_context=failure_context,
         )
     except (GitHubAPIError, ValueError, TypeError, KeyError, OSError) as exc:
         incident["replay_plan"] = {"status": "planning_unavailable", "execution": "not_executed",
