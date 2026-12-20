@@ -145,7 +145,8 @@ def _pr_triage(packet: dict[str, Any]) -> dict[str, Any]:
     metadata_ref = _evidence(evidence, "pull_request", url, "Pull-request metadata and lifecycle")
     ci = packet.get("ci") or {}
     check_runs = ((ci.get("check_runs") or {}).get("items") or [])
-    statuses = ((ci.get("combined_status") or {}).get("items") or [])
+    combined_status = ci.get("combined_status") or {}
+    statuses = combined_status.get("items") or []
     check_refs = []
     failed_checks = []
     pending_checks = []
@@ -165,15 +166,15 @@ def _pr_triage(packet: dict[str, Any]) -> dict[str, Any]:
         elif status in PENDING_STATUSES or conclusion is None:
             pending_checks.append(check)
 
-    status_refs = []
+    failed_status_refs = []
     for status_item in statuses:
         if isinstance(status_item, dict):
             ref = _evidence(
                 evidence, "commit_status", status_item.get("target_url") or url,
                 f"Commit status {status_item.get('context') or 'unknown'}: {status_item.get('state') or 'unknown'}",
             )
-            if ref:
-                status_refs.append(ref)
+            if ref and status_item.get("state") in ("failure", "error"):
+                failed_status_refs.append(ref)
 
     reviews_value = (packet.get("discussion") or {}).get("reviews")
     reviews = reviews_value if isinstance(reviews_value, list) else []
@@ -278,11 +279,48 @@ def _pr_triage(packet: dict[str, Any]) -> dict[str, Any]:
         and all(item.get("conclusion") == "success" for item in check_runs if isinstance(item, dict))
         and all(isinstance(item, dict) for item in check_runs) else "unknown"
     )
+    check_run_state = ci_state
+    combined_state = combined_status.get("state")
+    observed_states = [item.get("state") for item in statuses if isinstance(item, dict)]
+    # GitHub returns pending for a commit with no status contexts.
+    if not (
+        combined_state == "pending" and combined_status.get("total_count_reported") == 0 and not statuses
+    ):
+        observed_states.append(combined_state)
+    commit_status_state = (
+        "failure" if any(state in ("failure", "error") for state in observed_states) else
+        "pending" if "pending" in observed_states else
+        "success" if combined_status.get("complete") is True and "success" in observed_states
+        and all(state in ("success", None) for state in observed_states) else "unknown"
+    )
+    signals_disagree = (
+        check_run_state != "unknown" and commit_status_state != "unknown"
+        and check_run_state != commit_status_state
+    )
+    ci_state = "unknown" if signals_disagree else (
+        commit_status_state if check_run_state == "unknown" and commit_status_state in ("failure", "pending")
+        else check_run_state
+    )
+    if combined_state in ("failure", "error"):
+        ref = _evidence(evidence, "combined_commit_status", url, f"Combined Commit Status: {combined_state}")
+        if ref:
+            failed_status_refs.append(ref)
+    if classification == "open_for_review" and commit_status_state == "failure":
+        recommendations.append(_recommendation(
+            "pr.open_with_failed_commit_status", "investigate_failed_commit_status",
+            "The collected Commit Status evidence reports a failure or error.",
+            0.98, failed_status_refs,
+            limitations=["Commit Status evidence does not establish the cause or whether it blocks merging."],
+        ))
+
     coverage = {
         "source_report": "pr_review_packet",
         "source_report_schema": packet.get("schema_version"),
         "packet_complete": completeness.get("complete"),
         "check_runs": check_coverage,
+        "check_run_state": check_run_state,
+        "commit_status_state": commit_status_state,
+        "ci_signals_disagree": signals_disagree,
         "ci_state": ci_state,
         "linked_issue_errors": linked_errors,
         "linked_work_resolution": "partial" if linked_errors else (
@@ -352,6 +390,16 @@ def render_markdown(record: dict[str, Any]) -> str:
         f"- Actions applied: none", "",
         "## Recommendations", "",
     ]
+    coverage = record["coverage"]
+    if item["type"] == "pull_request":
+        ci_lines = [
+            "## CI signals", "",
+            f"- Check Runs: **{coverage.get('check_run_state', 'unknown')}**",
+            f"- Commit Statuses: **{coverage.get('commit_status_state', 'unknown')}**",
+        ]
+        if coverage.get("ci_signals_disagree"):
+            ci_lines.append("- **These signals disagree; this report does not determine merge eligibility.**")
+        lines[-2:-2] = ci_lines + [""]
     if record["recommendations"]:
         for recommendation in record["recommendations"]:
             lines.extend([
