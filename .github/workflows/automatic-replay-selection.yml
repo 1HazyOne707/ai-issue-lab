@@ -35,6 +35,8 @@ jobs:
         with:
           name: automatic-replay-inputs-${{ github.run_id }}
           path: ${{ runner.temp }}/replay/
+          # The staged directory contains only verified tracked snapshot files.
+          include-hidden-files: true
           if-no-files-found: error
   experiment:
     needs: select
