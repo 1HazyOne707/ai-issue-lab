@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -159,6 +160,64 @@ def assess_claim(
         },
     }
 
+
+
+def diagnose_ci_failure(log_excerpts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Identify explicit, deterministic failure causes stated in captured CI logs.
+
+    This intentionally recognizes only direct runtime diagnostics. It does not
+    infer a cause from a failed test name, traceback location, or changed file.
+    """
+    missing_modules: dict[str, list[dict[str, str]]] = {}
+    for excerpt in log_excerpts:
+        if not isinstance(excerpt, dict) or excerpt.get("status", "available") != "available":
+            continue
+        content = excerpt.get("excerpt")
+        if not isinstance(content, str):
+            continue
+        # Assertion messages may embed subprocess output as escaped newlines.
+        normalized = content.replace("\\n", "\n").replace("\\r", "\r")
+        for match in re.finditer(r"No module named ['\"]?([A-Za-z_][A-Za-z0-9_.]*)['\"]?", normalized):
+            module = match.group(1)
+            line_start = normalized.rfind("\n", 0, match.start()) + 1
+            line_end = normalized.find("\n", match.end())
+            if line_end < 0:
+                line_end = len(normalized)
+            evidence_line = normalized[line_start:line_end].strip()
+            missing_modules.setdefault(module, []).append({
+                "job": str(excerpt.get("job") or ""),
+                "step": str(excerpt.get("step") or ""),
+                "excerpt": evidence_line[:1000],
+            })
+
+    if len(missing_modules) == 1:
+        module, evidence = next(iter(missing_modules.items()))
+        return {
+            "status": "identified",
+            "classification": "missing_python_dependency",
+            "statement": f"The CI environment could not import Python module '{module}'.",
+            "dependency": module,
+            "confidence": "high",
+            "basis": "The failed-job log contains an explicit Python 'No module named' runtime error.",
+            "evidence": evidence[:10],
+            "limitations": [
+                "The log establishes that the module was unavailable to that interpreter; it does not by itself establish why the workflow environment lacked it."
+            ],
+        }
+    if len(missing_modules) > 1:
+        return {
+            "status": "ambiguous", "classification": "multiple_missing_python_dependencies",
+            "dependencies": sorted(missing_modules), "confidence": "moderate",
+            "basis": "The failed-job logs contain explicit missing-module errors for multiple modules.",
+            "evidence": [item for records in missing_modules.values() for item in records][:10],
+            "limitations": ["Multiple missing modules were observed; no single dependency is selected as the sole cause."],
+        }
+    return {
+        "status": "unresolved", "classification": "no_supported_log_diagnosis",
+        "confidence": "unassessed", "basis": "No recognized direct runtime diagnostic was present in available log excerpts.",
+        "evidence": [],
+        "limitations": ["A failed workflow or test identity alone is insufficient to establish root cause."],
+    }
 
 def build_incident_findings(
     repository: str, incident: dict[str, Any], *, collected_at: str,

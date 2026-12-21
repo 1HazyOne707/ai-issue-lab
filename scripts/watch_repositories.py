@@ -31,7 +31,7 @@ if __package__:
         extract_python_symbol_contexts, trace_test_to_source,
     )
     from .runtime_evidence import ARTIFACT_NAME_PREFIX, parse_runtime_trace_archives
-    from .evidence import build_incident_findings
+    from .evidence import build_incident_findings, diagnose_ci_failure
     from .attribution import rank_regression_candidates
 else:
     from code_intelligence import (
@@ -39,7 +39,7 @@ else:
         extract_python_symbol_contexts, trace_test_to_source,
     )
     from runtime_evidence import ARTIFACT_NAME_PREFIX, parse_runtime_trace_archives
-    from evidence import build_incident_findings
+    from evidence import build_incident_findings, diagnose_ci_failure
     from attribution import rank_regression_candidates
 
 API_ROOT = "https://api.github.com"
@@ -1524,6 +1524,7 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
         incident["comparison_status"] = "failed"
         incident["commit_comparison_status"] = "not_attempted"
         incident["evidence_errors"].append(f"previous successful run comparison: {exc}")
+    incident["failure_diagnosis"] = diagnose_ci_failure(incident.get("log_excerpts", []))
     incident["findings"] = build_incident_findings(
         full_name, incident, collected_at=utc_now().isoformat(),
     )
@@ -2088,6 +2089,19 @@ def render_markdown(report: dict[str, Any]) -> str:
                     f"overlap {candidate.get('overlap_type', 'unknown')}; "
                     f"relevance {candidate.get('relevance_score', 'unscored')}; causality not established"
                 )
+        diagnosis = incident.get("failure_diagnosis")
+        if isinstance(diagnosis, dict):
+            lines.extend(["", "#### CI failure diagnosis", "",
+                          f"- Status: {diagnosis.get('status', 'unknown')}",
+                          f"- Classification: {diagnosis.get('classification', 'unknown')}"])
+            if diagnosis.get("statement"):
+                lines.append(f"- Finding: {diagnosis['statement']}")
+            if diagnosis.get("dependency"):
+                lines.append(f"- Missing dependency: `{diagnosis['dependency']}`")
+            for evidence_item in diagnosis.get("evidence", []):
+                lines.append(f"- Log evidence ({evidence_item.get('job') or 'job'} / {evidence_item.get('step') or 'step'}): `{evidence_item.get('excerpt', '')}`")
+            for limitation in diagnosis.get("limitations", []):
+                lines.append(f"- Limitation: {limitation}")
         findings = incident.get("findings") or {}
         if findings.get("claims"):
             lines.extend(["", "#### Structured findings", ""])

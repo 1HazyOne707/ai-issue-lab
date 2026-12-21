@@ -62,7 +62,7 @@ For issue reports, only explicit closing-keyword references in the issue body or
 
 For PR packets, linked issues are used only when the PR collector resolved them. Collection errors are retained as `unresolved`, never treated as closed or absent.
 
-CI is `unknown` when check-run evidence is missing or incomplete. A successful CI state is reported only when check runs were collected and marked complete. Combined status is retained as source evidence but is not treated as full status-event history.
+CI failure is reported when a collected Check Run has a failing conclusion or a collected Commit Status has state `failure` or `error`. Collected pending evidence yields `pending` unless a failure is present. Success requires complete, nonempty, successful Check Runs and no non-success Commit Status items. Statuses-only success remains `unknown` because Combined Status is not full event history and does not establish complete check-run coverage. A failing Commit Status on an open non-draft PR triggers `investigate_failed_checks`, with the status evidence referenced; no failure cause or branch-protection policy is inferred.
 
 ## Side-effect boundary
 
