@@ -3,7 +3,7 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from scripts.evidence import assess_claim, build_incident_findings, make_claim, make_evidence
+from scripts.evidence import assess_claim, build_incident_findings, diagnose_ci_failure, make_claim, make_evidence
 
 
 NOW = "2026-12-15T22:00:00Z"
@@ -170,6 +170,55 @@ class EvidenceContractTests(unittest.TestCase):
         self.assertEqual(len(result["claims"]), 3)
         self.assertTrue(all(item["claim_type"] == "observation" for item in result["claims"]))
         self.assertTrue(all(item["definitive"] for item in result["claims"]))
+
+    def test_ci_diagnosis_prioritizes_explicit_missing_module_inside_assertion_output(self):
+        result = diagnose_ci_failure([{
+            "job": "test", "step": "Run analyzer tests", "status": "available",
+            "excerpt": "AssertionError: expected test output not found in '\\\\n/opt/python/bin/python: No module named pytest\\\\n'",
+        }])
+        self.assertEqual(result["status"], "identified")
+        self.assertEqual(result["classification"], "missing_python_dependency")
+        self.assertEqual(result["dependency"], "pytest")
+        self.assertEqual(result["confidence"], "high")
+        self.assertIn("No module named pytest", result["evidence"][0]["excerpt"])
+        self.assertIn("does not by itself establish why", result["limitations"][0])
+
+    def test_ci_diagnosis_does_not_infer_root_cause_from_test_failure_alone(self):
+        result = diagnose_ci_failure([{
+            "job": "test", "step": "Run tests", "status": "available",
+            "excerpt": "FAILED tests/test_app.py::test_expected_value\nAssertionError: 1 != 2",
+        }])
+        self.assertEqual(result["status"], "unresolved")
+        self.assertEqual(result["classification"], "no_supported_log_diagnosis")
+
+    def test_ci_diagnosis_reports_multiple_missing_modules_as_ambiguous(self):
+        result = diagnose_ci_failure([{
+            "status": "available", "excerpt": "ModuleNotFoundError: No module named 'alpha'\nNo module named beta",
+        }])
+        self.assertEqual(result["status"], "ambiguous")
+        self.assertEqual(result["dependencies"], ["alpha", "beta"])
+
+
+    def test_ci_diagnosis_identifies_missing_fixture_module_from_real_ci_error_shape(self):
+        result = diagnose_ci_failure([{
+            "job": "test", "step": "Run analyzer tests", "status": "available",
+            "excerpt": "ImportError: Failed to import test module: test_end_to_end_environment\n"
+                       "ModuleNotFoundError: No module named 'fixtures'",
+        }])
+        self.assertEqual(result["status"], "identified")
+        self.assertEqual(result["classification"], "missing_python_dependency")
+        self.assertEqual(result["dependency"], "fixtures")
+        self.assertIn("No module named 'fixtures'", result["evidence"][0]["excerpt"])
+
+    def test_ci_diagnosis_does_not_claim_root_cause_for_functional_assertion_failures(self):
+        result = diagnose_ci_failure([{
+            "job": "test", "step": "Run repository test suite", "status": "available",
+            "excerpt": "FAIL: test_unresolved_linked_issue_error_is_not_treated_as_closed\n"
+                       "AssertionError: 'open' != 'unresolved'",
+        }])
+        self.assertEqual(result["status"], "unresolved")
+        self.assertEqual(result["classification"], "no_supported_log_diagnosis")
+        self.assertEqual(result["evidence"], [])
 
 
 if __name__ == "__main__":
