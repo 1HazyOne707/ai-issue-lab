@@ -173,12 +173,12 @@ def _is_test(path):
     p = PurePosixPath(path)
     return any(x in {"test", "tests"} for x in p.parts) or p.name.startswith("test_") or p.name.endswith("_test.py")
 
-def select_replay(repository, token, run, incident, request_json, fetch_jobs, request_bytes, redact):
-    """Produce a replay plan, never run target code or infer causation."""
+def collect_failed_investigation(repository, token, run, incident, request_json, request_bytes, redact):
+    """Collect failed-run-only evidence; never inspect a later successful commit."""
     result = {"schema_version": "1.0", "repository": repository, "failed_run_id": run.get("id"),
               "status": "unavailable", "execution": "not_executed"}
     def stop(reason):
-        return {**result, "status": reason}
+        return {**result, "status": reason}, None, None
     failed = run.get("head_sha")
     if (run.get("conclusion") != "failure" or not isinstance(failed, str) or not _SHA.fullmatch(failed)
             or not run.get("workflow_id") or not run.get("head_branch") or not run.get("created_at")
@@ -211,6 +211,35 @@ def select_replay(repository, token, run, incident, request_json, fetch_jobs, re
     failed_tree = tree(failed)
     if not actual_failed or not failed_tree or tree(actual_failed) != failed_tree:
         return stop("failed_checkout_tree_not_verified")
+    return {**result, "status": "ready_for_native_investigation",
+            "failed_head_sha": failed, "failed_tested_sha": actual_failed,
+            "failed_tree_sha": failed_tree, "failed_job_id": job["job_id"],
+            "failed_run_attempt": run.get("run_attempt"), "cases": cases}, raw, job
+
+
+def select_replay(repository, token, run, incident, request_json, fetch_jobs, request_bytes, redact,
+                  *, failure_context=None):
+    """Produce a differential replay plan, reusing the failed-only evidence."""
+    if failure_context is None:
+        failure_context = collect_failed_investigation(
+            repository, token, run, incident, request_json, request_bytes, redact)
+    failed_plan, raw, job = failure_context
+    result = {"schema_version": "1.0", "repository": repository, "failed_run_id": run.get("id"),
+              "status": "unavailable", "execution": "not_executed"}
+    def stop(reason):
+        return {**result, "status": reason}
+    if failed_plan["status"] != "ready_for_native_investigation":
+        return stop(failed_plan["status"])
+    failed = failed_plan["failed_head_sha"]
+    actual_failed = failed_plan["failed_tested_sha"]
+    failed_tree = failed_plan["failed_tree_sha"]
+    cases = [dict(case) for case in failed_plan["cases"]]
+    root = f"/repos/{repository}"
+    def tree(sha):
+        if not sha or not _SHA.fullmatch(sha):
+            return None
+        payload = request_json(f"{root}/git/commits/{sha}", token)
+        return (payload.get("tree") or {}).get("sha")
     query = {"branch": run["head_branch"], "event": run["event"], "status": "success",
              "created": ">" + run["created_at"], "per_page": 100}
     payload = request_json(f"{root}/actions/workflows/{run['workflow_id']}/runs", token, query)
