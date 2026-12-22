@@ -99,6 +99,42 @@ class BuildTriageTests(unittest.TestCase):
         self.assertIn("does not establish the cause", failed["limitations"][0])
         self.assertEqual(record["item"]["attributes"]["ci_state"], "failure")
 
+    def test_mixed_successful_check_and_failing_commit_status(self):
+        packet = pr_packet()
+        packet["ci"]["combined_status"] = {"state": "failure", "items": [
+            {"context": "legacy/ci", "state": "failure",
+             "target_url": "https://github.com/acme/widget/status/12"}
+        ]}
+        record = build_triage.build_triage_record(packet)
+        self.assertEqual(record["item"]["attributes"]["ci_state"], "failure")
+        self.assertEqual(record["coverage"]["ci_state"], "failure")
+        recommendation = next(x for x in record["recommendations"]
+                              if x["action"] == "investigate_failed_checks")
+        refs = {e["ref"] for e in record["evidence"] if e["kind"] == "commit_status"}
+        self.assertTrue(refs.intersection(recommendation["evidence_refs"]))
+        self.assertEqual(record["actions_applied"], [])
+
+    def test_statuses_only_failure_is_not_unknown(self):
+        packet = pr_packet()
+        packet["ci"]["check_runs"] = {"complete": True, "items": []}
+        packet["ci"]["combined_status"] = {"state": "failure", "items": [
+            {"context": "legacy/ci", "state": "failure",
+             "target_url": "https://github.com/acme/widget/status/12"}
+        ]}
+        record = build_triage.build_triage_record(packet)
+        self.assertEqual(record["item"]["attributes"]["ci_state"], "failure")
+        self.assertIn("investigate_failed_checks",
+                      [r["action"] for r in record["recommendations"]])
+
+    def test_statuses_only_success_does_not_claim_complete_ci(self):
+        packet = pr_packet()
+        packet["ci"]["check_runs"] = {"complete": True, "items": []}
+        packet["ci"]["combined_status"] = {"state": "success", "items": [
+            {"context": "legacy/ci", "state": "success"}
+        ]}
+        record = build_triage.build_triage_record(packet)
+        self.assertEqual(record["item"]["attributes"]["ci_state"], "unknown")
+
     def test_open_pr_without_approval_recommends_review(self):
         record = build_triage.build_triage_record(pr_packet())
         self.assertEqual(record["item"]["classification"], "open_for_review")

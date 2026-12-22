@@ -166,6 +166,8 @@ def _pr_triage(packet: dict[str, Any]) -> dict[str, Any]:
             pending_checks.append(check)
 
     status_refs = []
+    failed_status_refs = []
+    pending_statuses = []
     for status_item in statuses:
         if isinstance(status_item, dict):
             ref = _evidence(
@@ -174,6 +176,10 @@ def _pr_triage(packet: dict[str, Any]) -> dict[str, Any]:
             )
             if ref:
                 status_refs.append(ref)
+                if status_item.get("state") in {"failure", "error"}:
+                    failed_status_refs.append(ref)
+            if status_item.get("state") == "pending":
+                pending_statuses.append(status_item)
 
     reviews_value = (packet.get("discussion") or {}).get("reviews")
     reviews = reviews_value if isinstance(reviews_value, list) else []
@@ -202,11 +208,11 @@ def _pr_triage(packet: dict[str, Any]) -> dict[str, Any]:
         "open_for_review" if state == "open" else "unknown"
     )
     recommendations = []
-    if classification == "open_for_review" and failed_checks:
+    if classification == "open_for_review" and (failed_checks or failed_status_refs):
         recommendations.append(_recommendation(
             "pr.open_with_failed_checks", "investigate_failed_checks",
-            f"{len(failed_checks)} collected check run(s) have a failing conclusion.",
-            0.98, [x for x in check_refs],
+            f"{len(failed_checks)} check run(s) and {len(failed_status_refs)} commit status(es) report failure.",
+            0.98, check_refs + failed_status_refs,
             limitations=["A failed check does not establish the cause of failure."],
         ))
     if classification == "open_for_review" and reviews_complete and "CHANGES_REQUESTED" in review_states:
@@ -273,10 +279,13 @@ def _pr_triage(packet: dict[str, Any]) -> dict[str, Any]:
     if isinstance((ci.get("check_runs") or {}).get("complete"), bool):
         check_coverage = "complete" if ci["check_runs"]["complete"] else "partial"
     ci_state = (
-        "failure" if failed_checks else "pending" if pending_checks else
+        "failure" if failed_checks or failed_status_refs else
+        "pending" if pending_checks or pending_statuses else
         "success" if check_runs and check_coverage == "complete"
         and all(item.get("conclusion") == "success" for item in check_runs if isinstance(item, dict))
-        and all(isinstance(item, dict) for item in check_runs) else "unknown"
+        and all(isinstance(item, dict) for item in check_runs)
+        and all(isinstance(item, dict) and item.get("state") == "success" for item in statuses)
+        else "unknown"
     )
     coverage = {
         "source_report": "pr_review_packet",
