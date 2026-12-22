@@ -1,6 +1,6 @@
 """Read-only, evidence-linked GitHub pull-request packet collector."""
 from __future__ import annotations
-import argparse, json, os, re
+import argparse, json, os, re, sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -219,8 +219,12 @@ def main() -> int:
     parser.add_argument("--output-dir", type=Path, default=Path("pr-review-packet"))
     args = parser.parse_args()
     if args.pr is None: parser.error("--pr or PR_NUMBER is required")
-    packet = collect_packet(GitHubClient(os.getenv("GITHUB_TOKEN", "")), args.owner, args.repo, args.pr)
-    paths = write_packet(packet, args.output_dir)
+    try:
+        packet = collect_packet(GitHubClient(os.getenv("GITHUB_TOKEN", "")), args.owner, args.repo, args.pr)
+        paths = write_packet(packet, args.output_dir)
+    except (GitHubAPIError, OSError, ValueError) as exc:
+        print(f"PR review packet collection failed: {exc}", file=sys.stderr)
+        return 1
     print(f"Wrote {paths[0]} and {paths[1]}")
     print(f"Evidence collection complete: {packet['completeness']['complete']}")
     return 0

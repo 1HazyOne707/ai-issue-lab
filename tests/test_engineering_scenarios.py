@@ -121,6 +121,7 @@ class EngineeringScenarioTests(unittest.TestCase):
         incident = event["summary"]["incident"]
         self.assertEqual(incident["jobs_status"], "retrieved")
         self.assertEqual(incident["logs_status"], "retrieved")
+        self.assertEqual(incident["failure_diagnosis"]["status"], "unresolved")
         self.assertEqual(incident["previous_successful_run"]["head_sha"], fixture["good_sha"])
         self.assertEqual(incident["commit_comparison"]["files"][0]["filename"], "src/calculator.py")
         self.assertEqual(incident["source_context_status"], "retrieved")
@@ -147,6 +148,34 @@ class EngineeringScenarioTests(unittest.TestCase):
         self.assertTrue(all(item["assessment"]["disposition"] == "verified_observation"
                             for item in incident["findings"]["claims"]))
         self.assertTrue(any("/actions/jobs/7700/logs" in path for path, _ in calls))
+
+    def test_explicit_missing_dependency_is_diagnosed_and_rendered(self):
+        with tempfile.TemporaryDirectory(prefix="ai-issue-lab-missing-dependency-") as directory:
+            fixture = create_regression_repository(Path(directory))
+            fixture["failure_output"] = (
+                "AssertionError: expected pytest output not found in "
+                "'\\n/opt/hostedtoolcache/Python/3.12.16/x64/bin/python: "
+                "No module named pytest\\n'"
+            )
+            events, errors, warnings, complete, _, _ = self._run_incident(fixture)
+
+        self.assertTrue(complete, errors)
+        self.assertEqual(warnings, [])
+        incident = events[0]["summary"]["incident"]
+        diagnosis = incident["failure_diagnosis"]
+        self.assertEqual(diagnosis["status"], "identified")
+        self.assertEqual(diagnosis["classification"], "missing_python_dependency")
+        self.assertEqual(diagnosis["dependency"], "pytest")
+        self.assertIn("No module named pytest", diagnosis["evidence"][0]["excerpt"])
+        markdown = watch_repositories.render_markdown({
+            "owner": "acme", "generated_at": watch_repositories.utc_now().isoformat(),
+            "repository_count": 1, "discovery_scope": "test", "repositories": ["acme/fixture"],
+            "events": events, "errors": [], "warnings": [],
+        })
+        self.assertIn("#### CI failure diagnosis", markdown)
+        self.assertIn("missing_python_dependency", markdown)
+        self.assertIn("Missing dependency: `pytest`", markdown)
+        self.assertIn("No module named pytest", markdown)
 
     def test_incomplete_evidence_is_not_reported_as_a_complete_investigation(self):
         with tempfile.TemporaryDirectory(prefix="ai-issue-lab-partial-") as directory:
