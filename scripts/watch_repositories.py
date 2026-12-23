@@ -1703,6 +1703,56 @@ def record_event(
     })
 
 
+def record_review_observation(
+    events: list[dict[str, Any]], seen: dict[str, str], observations: dict[str, Any],
+    repo: str, number: int, review: dict[str, Any], pull: dict[str, Any], now: datetime,
+) -> None:
+    """Record an observed review transition separately from its original submission."""
+    review_id = review.get("id")
+    submitted_at = review.get("submitted_at")
+    state = review.get("state")
+    summary = {
+        "pull_request": number, "state": state,
+        "author": compact_user(review.get("user")), "body": review.get("body") or "",
+    }
+    url = review.get("html_url") or pull.get("html_url")
+    if (not isinstance(review_id, int) or isinstance(review_id, bool)
+            or not isinstance(submitted_at, str) or not submitted_at
+            or not isinstance(state, str) or not state):
+        # No reliable review identity/revision; preserve existing collection behavior.
+        record_event(events, seen, repo, "pull_request_review", review_id,
+                     submitted_at, submitted_at, url, summary)
+        return
+    key = f"{number}:{review_id}"
+    prior = observations.get(key)
+    observed_at = now.isoformat()
+    if (isinstance(prior, dict) and prior.get("submitted_at") == submitted_at
+            and isinstance(prior.get("state"), str) and prior.get("state")):
+        if prior["state"] != state:
+            summary.update({
+                "previous_state": prior["state"],
+                "submitted_at": submitted_at,
+                "state_observed_at": observed_at,
+                "timestamp_basis": "state_observation",
+            })
+            # The API does not provide the transition instant. Do not substitute
+            # submission time or claim that the scan timestamp is occurrence time.
+            events.append({
+                "repository": repo, "kind": "pull_request_review", "id": review_id,
+                "updated_at": observed_at, "occurred_at": None,
+                "url": url, "summary": summary,
+            })
+    else:
+        # A legacy timestamp marker cannot prove what state was observed before.
+        # Seed the currently returned state without replaying a known submission.
+        record_event(events, seen, repo, "pull_request_review", review_id,
+                     submitted_at, submitted_at, url, summary)
+    observations[key] = {"submitted_at": submitted_at, "state": state,
+                         "last_observed_at": observed_at}
+    # Retain the original dedup marker while this review is still observed.
+    seen[f"{repo}:{event_key('pull_request_review', review_id, submitted_at)}"] = observed_at
+
+
 def record_incident_artifact_index(
     state: dict[str, Any], events: list[dict[str, Any]], watcher_run_id: str,
     observed_at: datetime,
@@ -1760,6 +1810,11 @@ def scan_repository(
         seen = {}
         repo_state["seen"] = seen
 
+    review_observations = repo_state.setdefault("review_observations", {})
+    if not isinstance(review_observations, dict):
+        review_observations = {}
+        repo_state["review_observations"] = review_observations
+
     def attempt(label: str, operation):
         nonlocal complete
         try:
@@ -1800,15 +1855,22 @@ def scan_repository(
                         lambda number=number: collection(f"/repos/{full_name}/pulls/{number}/reviews", token),
                     )
                     if reviews is not None:
+                        versions: dict[int, set[tuple[str, str]]] = {}
                         for review in reviews:
-                            record_event(
-                                events, seen, full_name, "pull_request_review", review.get("id"),
-                                review.get("submitted_at"), review.get("submitted_at"),
-                                review.get("html_url") or pull.get("html_url"),
-                                {
-                                    "pull_request": number, "state": review.get("state"),
-                                    "author": compact_user(review.get("user")), "body": review.get("body") or "",
-                                },
+                            rid, submitted, state = review.get("id"), review.get("submitted_at"), review.get("state")
+                            if isinstance(rid, int) and isinstance(submitted, str) and isinstance(state, str):
+                                versions.setdefault(rid, set()).add((submitted, state))
+                        conflicting = {rid for rid, values in versions.items() if len(values) > 1}
+                        if conflicting:
+                            complete = False
+                            errors.append(f"reviews for pull request #{number}: conflicting snapshots for {len(conflicting)} review(s); checkpoint withheld")
+                        for review in reviews:
+                            review_id = review.get("id")
+                            if isinstance(review_id, int) and review_id in conflicting:
+                                continue
+                            record_review_observation(
+                                events, seen, review_observations, full_name,
+                                number, review, pull, now,
                             )
 
     issue_comments = attempt(
@@ -1931,6 +1993,10 @@ def scan_repository(
     for key, timestamp in list(seen.items()):
         if not isinstance(timestamp, str) or timestamp < cutoff:
             del seen[key]
+    for key, observation in list(review_observations.items()):
+        timestamp = observation.get("last_observed_at") if isinstance(observation, dict) else None
+        if not isinstance(timestamp, str) or parse_time(timestamp, datetime.min.replace(tzinfo=timezone.utc)) < cutoff_time:
+            del review_observations[key]
     for key, evidence in list(incident_evidence.items()):
         updated_at = evidence.get("updated_at") if isinstance(evidence, dict) else None
         if not isinstance(updated_at, str) or parse_time(updated_at, now) < cutoff_time:
@@ -1965,6 +2031,10 @@ def render_markdown(report: dict[str, Any]) -> str:
             for key in ("state", "conclusion", "author", "branch", "event", "path"):
                 if summary.get(key) is not None:
                     lines.append(f"- {key.replace('_', ' ').title()}: {summary[key]}")
+            if summary.get("timestamp_basis") == "state_observation":
+                lines.append(f"- Previous state: {summary['previous_state']}")
+                lines.append(f"- Review submission: {summary['submitted_at']}")
+                lines.append(f"- State observed at: {summary['state_observed_at']} (transition time unknown)")
             incident = summary.get("incident")
             if isinstance(incident, dict):
                 lines.extend(["", "#### CI incident evidence", "",
