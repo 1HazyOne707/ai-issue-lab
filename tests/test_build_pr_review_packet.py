@@ -28,7 +28,7 @@ def fixture():
     root = "/repos/acme/widget"
     pr = {"html_url":"https://github.com/acme/widget/pull/8", "url":"api/pr/8",
           "title":"Implement widget", "body":"Closes #7 and fixes tools/specs#4",
-          "state":"open", "draft":False, "merged":False, "changed_files":1,
+          "state":"open", "draft":False, "merged":False, "changed_files":1, "commits":1,
           "user":{"login":"author"}, "base":{"sha":"base","ref":"main"},
           "head":{"sha":"head","ref":"feature"}}
     file = {"filename":"src/widget.py","status":"modified","additions":2,"deletions":1,

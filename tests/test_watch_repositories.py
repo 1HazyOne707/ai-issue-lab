@@ -423,7 +423,7 @@ class RepositoryWatcherTests(unittest.TestCase):
             },
         ]
         run = {
-            "id": 42, "workflow_id": 5, "name": "CI", "head_branch": "main",
+            "id": 42, "run_attempt": 1, "workflow_id": 5, "name": "CI", "head_branch": "main",
             "head_sha": "abc123", "created_at": "2026-12-07T10:00:00Z",
             "html_url": "https://example.test/run/42", "conclusion": "failure",
         }
@@ -799,7 +799,7 @@ class RepositoryWatcherTests(unittest.TestCase):
         )
 
     def test_build_ci_incident_uses_pull_request_base_when_no_prior_success_exists(self):
-        run = {"id": 42, "workflow_id": 5, "head_sha": "failed-sha",
+        run = {"id": 42, "run_attempt": 1, "workflow_id": 5, "head_sha": "failed-sha",
                "head_branch": "feature", "created_at": "2026-12-07T10:00:00Z"}
         comparison = {"files_status": "complete", "files": [
             {"filename": "src/triage.py", "status": "modified"},

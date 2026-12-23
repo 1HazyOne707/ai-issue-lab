@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import hashlib
 import json
 import re
@@ -133,6 +134,66 @@ def _issue_triage(report: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _review_time(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo is not None else None
+    except ValueError:
+        return None
+
+
+def _review_history(reviews: list, head: Any, complete: bool, evidence: list, url: str) -> list[dict[str, Any]]:
+    """Preserve history; select latest decisive observation only when order is known."""
+    records = []
+    groups: dict[str, list[dict[str, Any]]] = {}
+    decisive = {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
+    nondecisive = {"COMMENTED", "PENDING"}
+    for review in reviews:
+        if not isinstance(review, dict):
+            review = {}
+        state = str(review.get("state") or "").upper()
+        author = review.get("author")
+        author = author if isinstance(author, str) and author.strip() else None
+        commit = review.get("commit_id")
+        commit = commit if isinstance(commit, str) and commit else None
+        relation = "unknown" if not commit or not isinstance(head, str) or not head else (
+            "current_head" if commit == head else "other_revision")
+        submitted = review.get("created_at")
+        ref = _evidence(evidence, "pull_request_review", review.get("url") or url,
+            f"Review state {state or 'unknown'}; reviewer={author or 'unknown'}; "
+            f"reviewed revision={commit or 'unknown'}; relation={relation}; "
+            f"submitted={submitted or 'unknown'}")
+        record = {"id": review.get("id"), "author": author, "state": state or "unknown",
+                  "commit_id": commit, "head_relation": relation,
+                  "submitted_at": submitted, "evidence_ref": ref, "disposition": "unknown"}
+        records.append(record)
+        if not complete:
+            continue
+        if state in nondecisive:
+            record["disposition"] = "nondecisive"
+        elif author:
+            groups.setdefault(author.casefold(), []).append(record)
+    for group in groups.values():
+        if any(r["state"] not in decisive for r in group):
+            continue
+        if len(group) == 1:
+            group[0]["disposition"] = "latest"
+            continue
+        times = [_review_time(r["submitted_at"]) for r in group]
+        if any(t is None for t in times) or len(set(times)) != len(times):
+            continue
+        latest = max(range(len(group)), key=lambda i: times[i])
+        for i, record in enumerate(group):
+            record["disposition"] = "latest" if i == latest else "superseded"
+    evidence_by_ref = {item["ref"]: item for item in evidence}
+    for record in records:
+        if record["evidence_ref"]:
+            evidence_by_ref[record["evidence_ref"]]["claim"] += f"; disposition={record['disposition']}"
+    return records
+
+
 def _pr_triage(packet: dict[str, Any]) -> dict[str, Any]:
     source = packet.get("source") or {}
     pr = packet.get("pull_request") or {}
@@ -183,21 +244,12 @@ def _pr_triage(packet: dict[str, Any]) -> dict[str, Any]:
 
     reviews_value = (packet.get("discussion") or {}).get("reviews")
     reviews = reviews_value if isinstance(reviews_value, list) else []
-    reviews_complete = completeness.get("reviews") is True and isinstance(reviews_value, list)
-    review_refs = []
-    review_states = []
-    for review in reviews:
-        if not isinstance(review, dict):
-            continue
-        state = str(review.get("state") or "").upper()
-        if state:
-            review_states.append(state)
-        ref = _evidence(
-            evidence, "pull_request_review", review.get("url") or url,
-            f"Review state {state or 'unknown'}",
-        )
-        if ref:
-            review_refs.append(ref)
+    reviews_complete = (completeness.get("reviews") is True and isinstance(reviews_value, list)
+                        and completeness.get("snapshot_consistent") is not False)
+    review_history = _review_history(reviews, source.get("head_sha"), reviews_complete, evidence, url)
+    review_refs = [r["evidence_ref"] for r in review_history if r["evidence_ref"]]
+    review_states = [str(r.get("state")).upper() for r in reviews
+                     if isinstance(r, dict) and r.get("state")]
 
     merged = pr.get("merged") is True
     state = pr.get("state") if pr.get("state") in {"open", "closed"} else "unknown"
@@ -215,24 +267,50 @@ def _pr_triage(packet: dict[str, Any]) -> dict[str, Any]:
             0.98, check_refs + failed_status_refs,
             limitations=["A failed check does not establish the cause of failure."],
         ))
-    if classification == "open_for_review" and reviews_complete and "CHANGES_REQUESTED" in review_states:
-        recommendations.append(_recommendation(
-            "pr.review_changes_requested", "address_requested_review_changes",
-            "At least one collected review has state CHANGES_REQUESTED.",
-            0.98, review_refs,
-            limitations=["The packet preserves review text; this rule does not interpret requested changes."],
-        ))
-    elif classification == "open_for_review" and reviews_complete and not any(s == "APPROVED" for s in review_states):
-        review_collection_ref = _evidence(
-            evidence, "review_collection", url,
-            "Review collection completed and no APPROVED review was present",
-        )
-        recommendations.append(_recommendation(
-            "pr.no_approval_recorded", "request_or_complete_review",
-            "No APPROVED review appears in the collected review records.",
-            0.85, review_refs or ([review_collection_ref] if review_collection_ref else []),
-            limitations=["Absence of an approval in this packet is not proof that no review occurred outside the collected data."],
-        ))
+    review_assessment = "unknown"
+    # Review history is not a branch-protection or mergeability evaluation.
+    if reviews_complete:
+        outstanding = [r for r in review_history if r["state"] == "CHANGES_REQUESTED"
+                       and (r["disposition"] == "latest" or not r["author"])]
+        uncertain = [r for r in review_history if r["disposition"] == "unknown"]
+        approvals = [r for r in review_history if r["state"] == "APPROVED"
+                     and r["disposition"] == "latest" and r["head_relation"] == "current_head"]
+        if outstanding:
+            review_assessment = "review_follow_up"
+            if classification == "open_for_review":
+                scope = ("A latest collected reviewer stance requests changes on the current head."
+                         if all(r["head_relation"] == "current_head" and r["author"] for r in outstanding)
+                         else "Collected requests for changes include a review of some other revision, unknown revision, or unknown reviewer; verify whether they still apply.")
+                recommendations.append(_recommendation(
+                    "pr.review_changes_requested", "address_requested_review_changes", scope,
+                    0.98 if all(r["head_relation"] == "current_head" and r["author"] for r in outstanding) else 0.75,
+                    [r["evidence_ref"] for r in outstanding if r["evidence_ref"]],
+                    limitations=["The packet preserves review text; this rule does not interpret requested changes.",
+                                 "Branch protection and review validity are not evaluated."]))
+        elif uncertain:
+            review_assessment = "history_uncertain"
+            if classification == "open_for_review":
+                recommendations.append(_recommendation(
+                    "pr.review_history_uncertain", "verify_review_history",
+                    "Reviewer identity, state or decisive-review chronology is ambiguous in the collected evidence.",
+                    0.85, [r["evidence_ref"] for r in uncertain if r["evidence_ref"]],
+                    limitations=["Do not infer current approval or resolution from ambiguous history.",
+                                 "Branch protection and review validity are not evaluated."]))
+        elif approvals:
+            review_assessment = "current_head_approval_recorded"
+        else:
+            review_assessment = "no_current_head_approval"
+            if classification == "open_for_review":
+                review_collection_ref = _evidence(
+                    evidence, "review_collection", url,
+                    "Review collection completed; no latest identified approval of the packet head was established",
+                )
+                recommendations.append(_recommendation(
+                    "pr.no_approval_recorded", "request_or_complete_review",
+                    "No latest identified approval of the current head was established in the collected review records.",
+                    0.85, review_refs or ([review_collection_ref] if review_collection_ref else []),
+                    limitations=["An older or unidentified revision may have been reviewed; absence of current-head evidence is not proof that no review occurred.",
+                                 "Branch protection and review validity are not evaluated."]))
     if classification == "draft":
         recommendations.append(_recommendation(
             "pr.draft", "continue_draft_work_before_review",
@@ -298,6 +376,7 @@ def _pr_triage(packet: dict[str, Any]) -> dict[str, Any]:
             "collected" if completeness.get("linked_issues") is True else "unknown"
         ),
         "reviews": "collected" if reviews_complete else "unknown",
+        "review_assessment": review_assessment,
         "assessment": "not_performed",
         "labels_preserved": [],
     }
@@ -308,6 +387,7 @@ def _pr_triage(packet: dict[str, Any]) -> dict[str, Any]:
         {"draft": draft, "merged": merged, "base_ref": pr.get("base_ref"),
          "head_ref": pr.get("head_ref"), "base_sha": source.get("base_sha"),
          "head_sha": source.get("head_sha"), "review_states": review_states,
+         "review_history": review_history,
          "ci_state": ci_state, "labels": []},
     )
 
