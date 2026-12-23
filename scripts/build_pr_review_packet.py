@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit, parse_qs
 from urllib.request import Request, urlopen
 
 API = "https://api.github.com"
@@ -106,6 +106,90 @@ def source_records(kind: str, items: list[dict[str, Any]], fallback: str) -> lis
         records.append(record)
     return records
 
+def revision_identity(payload: Any) -> tuple[Any, Any]:
+    if not isinstance(payload, dict):
+        return None, None
+    return tuple(payload.get(key, {}).get("sha") if isinstance(payload.get(key), dict) else None
+                 for key in ("base", "head"))
+
+
+def file_revision_refs(file: dict[str, Any]) -> list[str]:
+    # Use only commit references actually supplied by the GitHub API.
+    # The file's own "sha" is a blob hash, not a commit hash.
+    refs = set()
+    for field in ("blob_url", "raw_url", "contents_url"):
+        value = file.get(field)
+        if not isinstance(value, str):
+            continue
+        try:
+            parsed = urlsplit(value)
+            if parsed.scheme != "https":
+                continue
+            parts = parsed.path.split("/")
+            if parsed.netloc == "github.com" and len(parts) >= 6 and parts[3] in ("blob", "raw"):
+                ref = parts[4]
+            elif parsed.netloc == "api.github.com" and parsed.path.startswith("/repos/"):
+                refs.update(ref.lower() for ref in parse_qs(parsed.query).get("ref", [])
+                            if re.fullmatch(r"[0-9a-fA-F]{40}", ref))
+                continue
+            else:
+                continue
+        except ValueError:
+            continue
+        if re.fullmatch(r"[0-9a-fA-F]{40}", ref):
+            refs.add(ref.lower())
+    return sorted(refs)
+
+
+def check_snapshot(client: GitHubClient, path: str, base_sha: str, head_sha: str,
+                   files: list[dict[str, Any]], commits: list[dict[str, Any]]) -> dict[str, Any]:
+    reasons, file_observations = [], []
+    initial = {"base_sha": base_sha, "head_sha": head_sha}
+    final = None
+    recheck_error = None
+    try:
+        last_base, last_head = revision_identity(client.get(path))
+        if not isinstance(last_base, str) or not last_base or not isinstance(last_head, str) or not last_head:
+            raise GitHubAPIError("Closing PR metadata missing base/head SHA")
+        final = {"base_sha": last_base, "head_sha": last_head}
+        if final != initial:
+            reasons.append("metadata_revision_changed")
+    except (GitHubAPIError, ValueError) as exc:
+        recheck_error = str(exc)
+        reasons.append("metadata_recheck_unavailable")
+    # Full commit hashes allow corroboration of the API's head-side references.
+    # Older caller-provided symbolic identities can only be compared as supplied.
+    immutable_head = isinstance(head_sha, str) and bool(re.fullmatch(r"[0-9a-fA-F]{40}", head_sha))
+    for file in files:
+        observed = file_revision_refs(file)
+        row = {"filename": file.get("filename"), "reported_commit_refs": observed,
+               "status": "not_checked"}
+        if file.get("status") == "removed":
+            # Deleted files may legitimately point to the previous revision.
+            row["status"] = "removed_reference_not_head_bound"
+        elif immutable_head:
+            if not observed:
+                row["status"] = "file_revision_unavailable"
+            elif any(ref != head_sha.lower() for ref in observed):
+                row["status"] = "file_revision_mismatch"
+            else:
+                row["status"] = "head_reference_matches"
+            if row["status"] in ("file_revision_unavailable", "file_revision_mismatch") and row["status"] not in reasons:
+                reasons.append(row["status"])
+        file_observations.append(row)
+    head_returned = None
+    if immutable_head:
+        head_returned = any(isinstance(x.get("sha"), str) and x["sha"].lower() == head_sha.lower() for x in commits)
+        if not head_returned:
+            reasons.append("head_commit_not_returned")
+    return {"status": "incomplete" if reasons else "observed_stable",
+            "initial": initial, "final": final, "reasons": reasons,
+            "metadata_recheck_error": recheck_error, "head_commit_returned": head_returned,
+            "file_observations": file_observations,
+            "note": "Two metadata observations and available head-side references; not an atomic snapshot. "
+                    "Transient changes, base-side patch identity, and removed-file provenance may remain unobserved."}
+
+
 def collect_packet(client: GitHubClient, owner: str, repo: str, number: int) -> dict[str, Any]:
     validate_target(owner, repo, number)
     root = f"/repos/{owner}/{repo}"
@@ -132,6 +216,7 @@ def collect_packet(client: GitHubClient, owner: str, repo: str, number: int) -> 
                 "title": issue["title"], "state": issue.get("state"), "body": issue.get("body") or "",
                 **acceptance_criteria(issue.get("body") or "")})
         except (GitHubAPIError, ValueError) as exc: issue_errors.append({"reference": ref["reference"], "url": ref["url"], "error": str(exc)})
+    snapshot = check_snapshot(client, f"{root}/pulls/{number}", base_sha, head_sha, files, commits)
     declared = pr.get("changed_files")
     file_count_ok = isinstance(declared, int) and declared == len(files)
     missing = [x.get("filename") for x in files if not isinstance(x.get("patch"), str)]
@@ -141,7 +226,7 @@ def collect_packet(client: GitHubClient, owner: str, repo: str, number: int) -> 
         "message": (x.get("commit") or {}).get("message") or "", "author": user_login(x.get("author")),
         "committer": user_login(x.get("committer")), "committed_at": ((x.get("commit") or {}).get("committer") or {}).get("date")}
         for x in commits]
-    completeness = {"pr_metadata": True, "changed_file_list": file_count_ok, "changed_file_count_reported": declared,
+    completeness = {"snapshot_consistent": snapshot["status"] == "observed_stable", "pr_metadata": True, "changed_file_list": file_count_ok, "changed_file_count_reported": declared,
         "changed_file_count_returned": len(files), "github_300_file_api_limit_reached": len(files) >= 300 and not file_count_ok,
         "patches": not missing, "files_without_patch": missing, "commits": True, "reviews": True,
         "inline_review_comments": True, "pr_discussion_comments": True, "check_runs": checks["complete"],
@@ -159,6 +244,7 @@ def collect_packet(client: GitHubClient, owner: str, repo: str, number: int) -> 
             "base_ref": pr["base"].get("ref"), "head_ref": pr["head"].get("ref"), "changed_files_reported": declared},
         "requirements": {"linked_issue_references": refs, "linked_issues": issues,
             "acceptance_criteria": [{"issue": i["reference"], "url": i["url"], "criterion": c} for i in issues for c in i["acceptance_criteria"]]},
+        "snapshot": snapshot,
         "changed_files": file_records, "commits": commit_records,
         "ci": {"head_sha": head_sha, "check_runs": checks, "combined_status": statuses},
         "discussion": {"reviews": source_records("review", reviews, pr.get("html_url", "")),
@@ -173,6 +259,17 @@ def render_markdown(packet: dict[str, Any]) -> str:
         f"- Generated: {packet['generated_at']}", f"- Evidence complete: **{c['complete']}**", "",
         "> Evidence only. Contributor code was not executed; no review verdict was produced.", "", "## Completeness", ""]
     out.extend(f"- {k}: {v}" for k, v in c.items() if k not in {"complete", "files_without_patch", "linked_issue_errors"})
+    if "snapshot" in packet:
+        snapshot = packet["snapshot"]
+        out.extend(["", "## Snapshot consistency", f"- Status: {snapshot['status']}",
+                    f"- Initial revision: {snapshot['initial']}", f"- Closing revision: {snapshot['final']}",
+                    f"- Reasons: {', '.join(snapshot['reasons']) or 'none observed'}",
+                    f"- {snapshot['note']}"])
+        if snapshot["metadata_recheck_error"]:
+            out.append(f"- Closing metadata unavailable: {snapshot['metadata_recheck_error']}")
+        for file in snapshot["file_observations"]:
+            if file["status"] in ("file_revision_mismatch", "file_revision_unavailable"):
+                out.append(f"- {file['filename']}: {file['status']} ({file['reported_commit_refs']})")
     for i in packet["requirements"]["linked_issues"]:
         out.extend(["", f"## [{i['reference']}]({i['url']}) — {i['title']}", f"- State: {i.get('state')}"])
         out.extend([f"- Acceptance criterion: {x}" for x in i["acceptance_criteria"]] or ["- No criteria bullets found under recognized headings."])
