@@ -254,6 +254,7 @@ def select_replay(repository, token, run, incident, request_json, fetch_jobs, re
         and r["head_sha"] != failed
         and (r.get("head_repository") or {}).get("full_name", "").casefold() == repository.casefold()),
         key=lambda r: (_time(r["created_at"]), r["id"]))
+    missing_attempt = False
     for candidate in candidates:
         repaired = candidate["head_sha"]
         comparison = request_json(f"{root}/compare/{failed}...{repaired}", token)
@@ -266,7 +267,11 @@ def select_replay(repository, token, run, incident, request_json, fetch_jobs, re
             return stop("forward_diff_unavailable_or_incomplete")
         if not all(isinstance(f, dict) for f in files):
             return stop("unsupported_forward_diff")
-        later_jobs = [j for j in fetch_jobs(repository, candidate["id"], token)
+        attempt = candidate.get("run_attempt")
+        if type(attempt) is not int or attempt <= 0:
+            missing_attempt = True
+            continue
+        later_jobs = [j for j in fetch_jobs(repository, candidate["id"], token, run_attempt=attempt)
                       if j.get("name") == job.get("name") and j.get("conclusion") == "success"]
         if len(later_jobs) != 1:
             continue
@@ -311,7 +316,7 @@ def select_replay(repository, token, run, incident, request_json, fetch_jobs, re
                                  else "Selected files are not a complete dependency closure."),
                     "A successful workflow is a candidate, not proof of repair.",
                     "Only trusted isolated runners may execute this plan."]}
-    return stop("awaiting_later_success")
+    return stop("success_job_evidence_unavailable" if missing_attempt else "awaiting_later_success")
 
 def stage_snapshots(plan, destination, token, request_json):
     """Stage selected files as data, with Git blob verification; never import them."""

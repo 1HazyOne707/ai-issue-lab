@@ -16,18 +16,18 @@ class EngineeringScenarioTests(unittest.TestCase):
         now = watch_repositories.utc_now()
         updated = updated_at or (now - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
         failed_run = {
-            "id": 770, "workflow_id": 9, "updated_at": updated,
+            "id": 770, "run_attempt": 1, "workflow_id": 9, "updated_at": updated,
             "created_at": updated, "html_url": "https://github.com/acme/fixture/actions/runs/770",
             "name": "Fixture CI", "status": "completed", "conclusion": "failure",
             "head_branch": "main", "head_sha": fixture["failed_sha"], "event": "push",
         }
         previous_run = {
-            "id": 769, "workflow_id": 9, "created_at": (now - timedelta(hours=1)).isoformat(),
+            "id": 769, "run_attempt": 1, "workflow_id": 9, "created_at": (now - timedelta(hours=1)).isoformat(),
             "updated_at": (now - timedelta(hours=1)).isoformat(), "html_url": "https://github.com/acme/fixture/actions/runs/769",
             "conclusion": "success", "head_branch": "main", "head_sha": fixture["good_sha"],
         }
         job = {
-            "id": 7700, "name": "unit tests", "conclusion": "failure",
+            "id": 7700, "run_attempt": 1, "name": "unit tests", "conclusion": "failure",
             "html_url": "https://github.com/acme/fixture/actions/runs/770/job/7700",
             "steps": [{"name": "Run unit tests", "number": 3, "conclusion": "failure"}],
         }
@@ -37,7 +37,7 @@ class EngineeringScenarioTests(unittest.TestCase):
             calls.append((path, params or {}))
             if path.endswith("/actions/runs"):
                 return {"total_count": 1, "workflow_runs": [failed_run]}
-            if path.endswith("/actions/runs/770/jobs"):
+            if path.endswith(("/actions/runs/770/jobs", "/actions/runs/770/attempts/1/jobs")):
                 return {"total_count": 1, "jobs": [job]}
             if path.endswith("/actions/runs/770/artifacts"):
                 if artifact_access_error:

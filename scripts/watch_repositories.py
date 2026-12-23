@@ -166,16 +166,23 @@ def request_bytes(path: str, token: str) -> bytes:
         raise GitHubAPIError(f"Could not reach GitHub API: {exc.reason} ({path})") from exc
 
 
-def fetch_workflow_jobs(full_name: str, run_id: int, token: str) -> list[dict[str, Any]]:
+def fetch_workflow_jobs(full_name: str, run_id: int, token: str, *, run_attempt: int | None = None) -> list[dict[str, Any]]:
+    path = (f"/repos/{full_name}/actions/runs/{run_id}/attempts/{run_attempt}/jobs"
+            if run_attempt is not None else f"/repos/{full_name}/actions/runs/{run_id}/jobs")
     jobs: list[dict[str, Any]] = []
     for page in range(1, 101):
         payload = request_json(
-            f"/repos/{full_name}/actions/runs/{run_id}/jobs", token,
+            path, token,
             {"per_page": PAGE_SIZE, "page": page},
         )
         if not isinstance(payload, dict) or not isinstance(payload.get("jobs"), list):
             raise GitHubAPIError("workflow jobs response is missing jobs array")
         page_jobs = [job for job in payload["jobs"] if isinstance(job, dict)]
+        if run_attempt is not None and any(
+            job.get("run_attempt") is not None and job.get("run_attempt") != run_attempt
+            for job in page_jobs
+        ):
+            raise GitHubAPIError("workflow jobs response contains a different run attempt")
         jobs.extend(page_jobs)
         if len(page_jobs) < PAGE_SIZE:
             return jobs
@@ -1195,8 +1202,10 @@ def fetch_commit_comparison(
 def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[str, Any]:
     """Build a source-linked incident record; evidence retrieval failures remain explicit."""
     run_id = run.get("id")
+    raw_attempt = run.get("run_attempt")
+    attempt = raw_attempt if type(raw_attempt) is int and raw_attempt > 0 else None
     incident: dict[str, Any] = {
-        "run_id": run_id, "workflow_id": run.get("workflow_id"),
+        "run_id": run_id, "run_attempt": attempt, "workflow_id": run.get("workflow_id"),
         "workflow": (run.get("workflow") or {}).get("name") or run.get("name"),
         "conclusion": run.get("conclusion"), "branch": run.get("head_branch"),
         "head_sha": run.get("head_sha"), "created_at": run.get("created_at"),
@@ -1205,10 +1214,12 @@ def build_ci_incident(full_name: str, token: str, run: dict[str, Any]) -> dict[s
         "runtime_evidence": {"status": "not_attempted", "failed_tests": []},
     }
     try:
-        jobs = fetch_workflow_jobs(full_name, int(run_id), token)
+        if attempt is None:
+            raise GitHubAPIError("workflow run attempt unavailable; cannot attribute job evidence to original failure")
+        jobs = fetch_workflow_jobs(full_name, int(run_id), token, run_attempt=attempt)
         incident["failed_jobs"] = [
             {
-                "job_id": job.get("id"), "name": job.get("name"),
+                "job_id": job.get("id"), "name": job.get("name"), "run_attempt": attempt,
                 "conclusion": job.get("conclusion"), "url": job.get("html_url"),
                 "failed_steps": [
                     {"name": step.get("name"), "number": step.get("number"),
