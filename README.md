@@ -201,3 +201,10 @@ AI Issue Lab can consume test-scoped Tracer Tree runtime observations from GitHu
 - [How monitored repositories can upload runtime artifacts](docs/tracer-tree-ci-instrumentation.md)
 
 The producer plugin is in draft [Tracer Tree PR #29](https://github.com/1HazyOne707/tracer-tree/pull/29). No monitored repository workflow is changed automatically; runtime evidence remains unavailable until a repository explicitly opts in.
+
+### Native evidence-provider contract (read-only)
+
+The deterministic provider adapter wraps existing local producer results without
+collection, interpretation, network, execution or write authority. See
+[the provider contract](docs/native-evidence-provider-contract.md) for current
+producer shapes, legacy input compatibility and explicit limitations.
