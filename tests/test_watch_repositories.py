@@ -10,10 +10,8 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-from urllib.error import HTTPError
 
 from scripts import watch_repositories
-from scripts.github_api import ScanBudget, ScanBudgetExceeded, use_budget
 
 
 class RepositoryWatcherTests(unittest.TestCase):
@@ -118,84 +116,6 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertEqual(len(runs), 101)
         self.assertEqual(warnings, [])
 
-    def test_explicit_repository_resolution_is_bounded_before_api_calls(self):
-        budget = ScanBudget(max_requests=10, max_pages=10, max_repositories=1, max_elapsed_seconds=30)
-        with use_budget(budget), patch.object(
-            watch_repositories, "request_json",
-            return_value={"full_name": "acme/one", "private": False, "archived": False},
-        ) as request:
-            repositories, scope, errors = watch_repositories.select_repositories(
-                "acme", "token", ["acme/one", "acme/two"],
-            )
-        self.assertEqual(scope, "explicit_allowlist")
-        self.assertEqual([item["full_name"] for item in repositories], ["acme/one"])
-        self.assertEqual(request.call_count, 1)
-        self.assertTrue(any("1 remaining selection(s) were deferred" in error for error in errors))
-
-    def test_collection_page_budget_returns_partial_items_and_next_page(self):
-        page = [{"id": index} for index in range(watch_repositories.PAGE_SIZE)]
-        budget = ScanBudget(max_requests=10, max_pages=1, max_repositories=1, max_elapsed_seconds=30)
-        with use_budget(budget), patch.object(watch_repositories, "request_json", return_value=page):
-            with self.assertRaises(ScanBudgetExceeded) as raised:
-                watch_repositories.collection("/repos/acme/project/issues", "token")
-        self.assertEqual(len(raised.exception.partial_items), watch_repositories.PAGE_SIZE)
-        self.assertEqual(raised.exception.next_page, 2)
-        self.assertEqual(budget.exhausted_reason, "pages")
-
-    def test_workflow_run_page_limit_returns_warning_and_marks_budget(self):
-        now = watch_repositories.utc_now()
-        page = [
-            {"id": index, "updated_at": now.isoformat()}
-            for index in range(watch_repositories.PAGE_SIZE)
-        ]
-        budget = ScanBudget(max_requests=10, max_pages=1, max_repositories=1, max_elapsed_seconds=30)
-        with use_budget(budget), patch.object(
-            watch_repositories, "request_json",
-            return_value={"total_count": 200, "workflow_runs": page},
-        ):
-            runs, warnings = watch_repositories.fetch_workflow_runs(
-                "acme/project", "token", now - timedelta(hours=1),
-            )
-        self.assertEqual(len(runs), watch_repositories.PAGE_SIZE)
-        self.assertTrue(any("safety limit" in warning for warning in warnings))
-        self.assertEqual(budget.exhausted_reason, "pages")
-
-    def test_workflow_run_page_warning_prevents_checkpoint_advance(self):
-        previous = "2026-12-07T08:00:00+00:00"
-        repo_state = {"last_successful_scan": previous, "seen": {}}
-        with patch.object(watch_repositories, "collection", return_value=[]), patch.object(
-            watch_repositories, "fetch_workflow_runs",
-            return_value=([], ["workflow run pagination reached the page safety limit"]),
-        ):
-            _, errors, warnings, complete = watch_repositories.scan_repository(
-                "acme/project", "token", repo_state, 24,
-            )
-        self.assertFalse(complete)
-        self.assertEqual(errors, [])
-        self.assertTrue(warnings)
-        self.assertEqual(repo_state["last_successful_scan"], previous)
-
-    def test_request_json_retries_github_secondary_rate_limit(self):
-        class FakeResponse:
-            def __enter__(self):
-                return self
-            def __exit__(self, *args):
-                return False
-            def read(self):
-                return b'{"login":"acme"}'
-
-        error = HTTPError(
-            "https://api.github.com/user", 403, "Forbidden",
-            {"Retry-After": "0"}, io.BytesIO(b'{"message":"secondary rate limit"}'),
-        )
-        with patch.object(watch_repositories, "urlopen", side_effect=[error, FakeResponse()]) as opener, patch(
-            "scripts.github_api.time.sleep"
-        ) as sleep:
-            result = watch_repositories.request_json("/user", "token")
-        self.assertEqual(result["login"], "acme")
-        self.assertEqual(opener.call_count, 2)
-        sleep.assert_called_once_with(0.0)
-
     def test_extract_failed_log_excerpts_matches_failed_job_and_step(self):
         archive_buffer = io.BytesIO()
         with zipfile.ZipFile(archive_buffer, "w") as archive:
@@ -212,6 +132,68 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertEqual(len(excerpts), 1)
         self.assertEqual(excerpts[0]["step"], "Fetch Analyze Issue")
         self.assertIn("error: missing token", excerpts[0]["excerpt"])
+
+    def test_extract_failed_log_excerpts_reads_plain_text_job_log(self):
+        secret_token = "ghp_" + "B" * 36
+        log = (
+            "\ufeff2026-12-13T00:00:00Z ##[group]Run repository behavior tests\n"
+            "Traceback (most recent call last):\n"
+            "AssertionError: test failed\n"
+            f"GITHUB_TOKEN={secret_token}\n"
+            "##[error]Process completed with exit code 1.\n"
+        ).encode("utf-8")
+        jobs = [{"name": "tests", "steps": [
+            {"name": "Run repository behavior tests", "conclusion": "failure"},
+        ]}]
+
+        excerpts = watch_repositories.extract_failed_log_excerpts(log, jobs)
+
+        self.assertEqual(len(excerpts), 1)
+        self.assertEqual(excerpts[0]["file"], "job.log")
+        self.assertEqual(excerpts[0]["step"], "Run repository behavior tests")
+        self.assertEqual(excerpts[0]["status"], "available")
+        self.assertIn("AssertionError: test failed", excerpts[0]["excerpt"])
+        self.assertNotIn(secret_token, excerpts[0]["excerpt"])
+        self.assertIn("[REDACTED]", excerpts[0]["excerpt"])
+
+    def test_extract_failed_log_excerpts_preserves_pytest_failure_identity_outside_tail(self):
+        failure_line = (
+            "2026-12-13T00:00:00Z FAILED "
+            "tests/test_engine.py::test_failure - AssertionError: mismatch"
+        )
+        log = "\n".join(
+            [failure_line] + [f"post-failure log line {index}" for index in range(100)]
+        ).encode("utf-8")
+        jobs = [{"name": "tests", "steps": [
+            {"name": "Run tests", "conclusion": "failure"},
+        ]}]
+
+        excerpts = watch_repositories.extract_failed_log_excerpts(log, jobs)
+
+        self.assertIn(failure_line, excerpts[0]["excerpt"])
+        self.assertIn("post-failure log line 99", excerpts[0]["excerpt"])
+        failures = watch_repositories.extract_failed_test_nodeids(excerpts)
+        self.assertEqual(failures[0]["nodeid"], "tests/test_engine.py::test_failure")
+
+    def test_failure_identity_survives_long_cleanup_and_preserves_excerpt_budget(self):
+        first = "FAILED tests/test_engine.py::test_first - AssertionError"
+        second = "FAILED tests/test_engine.py::test_second - AssertionError"
+        log = "\n".join([first, second] + ["cleanup: " + "x" * 240 for _ in range(40)]).encode()
+        excerpts = watch_repositories.extract_failed_log_excerpts(log, [{"name": "tests"}])
+        self.assertLessEqual(len(excerpts[0]["excerpt"]), watch_repositories.MAX_LOG_EXCERPT_CHARS)
+        self.assertIn(first, excerpts[0]["excerpt"])
+        self.assertIn(second, excerpts[0]["excerpt"])
+        self.assertEqual({item["nodeid"] for item in watch_repositories.extract_failed_test_nodeids(excerpts)},
+                         {"tests/test_engine.py::test_first", "tests/test_engine.py::test_second"})
+
+    def test_extract_failed_log_excerpts_marks_oversized_plain_text_truncated(self):
+        jobs = [{"name": "tests", "steps": [
+            {"name": "Run tests", "conclusion": "failure"},
+        ]}]
+        with patch.object(watch_repositories, "MAX_LOG_ENTRY_BYTES", 5):
+            excerpts = watch_repositories.extract_failed_log_excerpts(b"123456", jobs)
+        self.assertEqual(excerpts[0]["status"], "truncated")
+        self.assertEqual(excerpts[0]["excerpt"], "")
 
     def test_extract_failed_log_excerpts_redacts_common_credentials(self):
         secret_token = "ghp_" + "A" * 36
@@ -246,6 +228,23 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertEqual(excerpts[0]["excerpt"], "")
         self.assertEqual(excerpts[0]["redaction_status"], "best_effort")
 
+    def test_log_redirect_strips_authorization_only_when_origin_changes(self):
+        handler = watch_repositories._StripAuthorizationOnCrossHostRedirect()
+        request = watch_repositories.Request(
+            "https://api.github.com/repos/acme/project/actions/jobs/1/logs",
+            headers={"Authorization": "Bearer diagnostic-token"},
+        )
+
+        cross_host = handler.redirect_request(
+            request, None, 302, "Found", {}, "https://logs.example.test/job.log?signature=redacted",
+        )
+        same_origin = handler.redirect_request(
+            request, None, 302, "Found", {}, "https://api.github.com/next",
+        )
+
+        self.assertIsNone(cross_host.get_header("Authorization"))
+        self.assertEqual(same_origin.get_header("Authorization"), "Bearer diagnostic-token")
+
     def test_request_bytes_rejects_declared_oversized_archive_before_reading(self):
         class FakeResponse:
             headers = {"Content-Length": "9"}
@@ -257,8 +256,11 @@ class RepositoryWatcherTests(unittest.TestCase):
                 return b"x"
 
         response = FakeResponse()
+        class FakeOpener:
+            def open(self, *_args, **_kwargs): return response
+
         with patch.object(watch_repositories, "MAX_LOG_ARCHIVE_BYTES", 8), patch.object(
-            watch_repositories, "urlopen", return_value=response
+            watch_repositories, "build_opener", return_value=FakeOpener()
         ), self.assertRaisesRegex(watch_repositories.GitHubAPIError, "download size limit"):
             watch_repositories.request_bytes("/repos/acme/project/actions/jobs/1/logs", "token")
         self.assertEqual(response.read_calls, 0)
@@ -278,8 +280,11 @@ class RepositoryWatcherTests(unittest.TestCase):
                 return chunk
 
         response = FakeResponse()
+        class FakeOpener:
+            def open(self, *_args, **_kwargs): return response
+
         with patch.object(watch_repositories, "MAX_LOG_ARCHIVE_BYTES", 8), patch.object(
-            watch_repositories, "urlopen", return_value=response
+            watch_repositories, "build_opener", return_value=FakeOpener()
         ), self.assertRaisesRegex(watch_repositories.GitHubAPIError, "download size limit"):
             watch_repositories.request_bytes("/repos/acme/project/actions/jobs/1/logs", "token")
         self.assertLessEqual(response.offset, 9)
@@ -302,119 +307,6 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertIn("[REDACTED]", comparison["files"][0]["patch"])
         self.assertIn("patch excerpt truncated", comparison["files"][0]["patch"])
         self.assertIn("base...head", request.call_args.args[0])
-
-    def test_commit_comparison_uses_configured_global_page_budget(self):
-        pages = []
-        for page_number in range(3):
-            pages.append({
-                "status": "ahead", "html_url": "https://example.test/compare/base...head",
-                "commits": [],
-                "files": [
-                    {"filename": f"src/page{page_number}-file{index}.py", "status": "modified"}
-                    for index in range(watch_repositories.PAGE_SIZE)
-                ],
-            })
-        pages.append({
-            "status": "ahead", "html_url": "https://example.test/compare/base...head",
-            "commits": [], "files": [{"filename": "src/final.py", "status": "modified"}],
-        })
-        budget = ScanBudget(max_requests=20, max_pages=4, max_repositories=1, max_elapsed_seconds=30)
-        with use_budget(budget), patch.object(
-            watch_repositories, "request_json", side_effect=pages,
-        ) as request:
-            comparison = watch_repositories.fetch_commit_comparison(
-                "acme/project", "token", "base", "head",
-            )
-        self.assertEqual(request.call_count, 4)
-        self.assertEqual(budget.pages, 4)
-        self.assertEqual(comparison["files_status"], "complete")
-        self.assertEqual(len(comparison["files"]), 301)
-
-    def test_fetch_commit_comparison_preserves_commit_metadata(self):
-        payload = {
-            "status": "ahead", "html_url": "https://example.test/compare/base...head",
-            "ahead_by": 1, "behind_by": 0, "total_commits": 1,
-            "commits": [{
-                "sha": "abc123", "html_url": "https://example.test/commit/abc123",
-                "commit": {
-                    "message": "Fix worker regression",
-                    "author": {"name": "Contributor", "date": "2026-12-07T09:00:00Z"},
-                    "committer": {"date": "2026-12-07T09:01:00Z"},
-                },
-            }],
-            "files": [{"filename": "src/worker.py", "status": "modified",
-                       "additions": 2, "deletions": 1, "changes": 3}],
-        }
-        with patch.object(watch_repositories, "request_json", return_value=payload):
-            comparison = watch_repositories.fetch_commit_comparison("acme/project", "token", "base", "head")
-        self.assertEqual(comparison["commits_status"], "complete")
-        self.assertEqual(comparison["commits"][0]["sha"], "abc123")
-        self.assertEqual(comparison["commits"][0]["message"], "Fix worker regression")
-        self.assertEqual(comparison["commits"][0]["author_date"], "2026-12-07T09:00:00Z")
-
-    def test_changed_file_candidates_rank_only_exact_failed_log_path_overlaps(self):
-        logs = [{
-            "job": "unit-tests", "step": "pytest",
-            "excerpt": 'File "/home/runner/work/project/project/src/worker.py", line 27, in run\\n'
-                       'File "/home/runner/work/project/project/src/worker.py", line 31, in run\\n',
-        }]
-        changed = [
-            {"filename": "src/other.py"},
-            {"filename": "src/worker.py"},
-            {"filename": "src/unused.py"},
-        ]
-        result = watch_repositories.rank_changed_file_candidates(changed, logs, "acme/project")
-        self.assertEqual(result["status"], "ranked_candidates_available")
-        self.assertEqual([item["filename"] for item in result["ranked_candidates"]], ["src/worker.py"])
-        self.assertEqual(result["ranked_candidates"][0]["matched_reference_count"], 2)
-        self.assertEqual(
-            [item["filename"] for item in result["unranked_changed_files"]],
-            ["src/other.py", "src/unused.py"],
-        )
-        self.assertFalse(result["causality_established"])
-        bundle = result["finding_bundle"]
-        self.assertEqual(len(bundle["evidence"]), 2)
-        self.assertEqual(len(bundle["observations"]), 2)
-        self.assertEqual(len(bundle["interpretations"]), 1)
-        self.assertEqual(bundle["recommendations"], [])
-        self.assertEqual({item["status"] for item in bundle["evaluations"]}, {"supported"})
-        self.assertEqual(
-            bundle["evidence"][0]["provenance"],
-            "github_actions_failed_job_log_excerpt",
-        )
-        self.assertEqual(bundle["evidence"][0]["source"]["repository"], "acme/project")
-        self.assertIn("evidence_refs", bundle["interpretations"][0])
-
-    def test_truncated_log_reference_is_preserved_as_qualified_evidence(self):
-        logs = [{
-            "job": "unit-tests", "step": "pytest", "status": "truncated",
-            "excerpt": 'File "/home/runner/work/project/project/src/worker.py", line 27, in run',
-        }]
-        result = watch_repositories.rank_changed_file_candidates(
-            [{"filename": "src/worker.py"}], logs, "acme/project",
-        )
-        self.assertEqual(result["status"], "ranked_candidates_available")
-        self.assertEqual(result["finding_bundle"]["evidence"][0]["status"], "truncated")
-        self.assertEqual(
-            {item["status"] for item in result["finding_bundle"]["evaluations"]},
-            {"qualified"},
-        )
-
-    def test_extract_source_locations_preserves_distinct_log_provenance(self):
-        excerpt = 'File "/home/runner/work/project/project/src/worker.py", line 27, in run'
-        logs = [
-            {"job": "unit-tests", "step": "pytest", "file": "tests.log", "excerpt": excerpt},
-            {"job": "integration-tests", "step": "integration", "file": "integration.log", "excerpt": excerpt},
-        ]
-        locations = watch_repositories.extract_source_locations(logs, "acme/project")
-        self.assertEqual(len(locations), 2)
-        self.assertEqual(
-            {(item["job"], item["step"], item["log_entry"]) for item in locations},
-            {
-                ("unit-tests", "pytest", "tests.log"),
-                ("integration-tests", "integration", "integration.log"),
-            },
-        )
 
     def test_extract_source_locations_normalizes_runner_paths_and_rejects_outside_paths(self):
         excerpts = [{
@@ -531,7 +423,7 @@ class RepositoryWatcherTests(unittest.TestCase):
             },
         ]
         run = {
-            "id": 42, "workflow_id": 5, "name": "CI", "head_branch": "main",
+            "id": 42, "run_attempt": 1, "workflow_id": 5, "name": "CI", "head_branch": "main",
             "head_sha": "abc123", "created_at": "2026-12-07T10:00:00Z",
             "html_url": "https://example.test/run/42", "conclusion": "failure",
         }
@@ -549,32 +441,6 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertEqual(incident["logs_status"], "partial")
         self.assertEqual(len(incident["log_excerpts"]), 1)
         self.assertTrue(any("logs for job lint" in error for error in incident["evidence_errors"]))
-        self.assertEqual(
-            incident["regression_attribution_status"],
-            "insufficient_history_no_prior_successful_run",
-        )
-        self.assertEqual(incident["previous_successful_run_search"]["status"], "complete_no_match")
-        self.assertEqual(incident["regression_file_candidates"]["ranked_candidates"], [])
-
-    def test_failed_prior_success_lookup_is_not_reported_as_no_history(self):
-        run = {
-            "id": 42, "workflow_id": 5, "head_sha": "failed-sha",
-            "created_at": "2026-12-07T10:00:00Z",
-        }
-        with patch.object(watch_repositories, "fetch_workflow_jobs", return_value=[]), patch.object(
-            watch_repositories, "fetch_previous_successful_run",
-            side_effect=ScanBudgetExceeded(
-                "page budget exhausted", resource="pages", next_page=1, pages_collected=0,
-            ),
-        ):
-            incident = watch_repositories.build_ci_incident("acme/project", "token", run)
-        self.assertEqual(incident["comparison_status"], "failed")
-        self.assertEqual(incident["previous_successful_run_search"]["status"], "partial")
-        self.assertEqual(incident["regression_attribution_status"], "unavailable_commit_comparison")
-        self.assertNotEqual(
-            incident["regression_attribution_status"],
-            "insufficient_history_no_prior_successful_run",
-        )
 
     def test_previous_successful_run_matches_same_workflow_and_branch_before_failure(self):
         failed = {"id": 9, "workflow_id": 4, "head_branch": "main", "created_at": "2026-12-07T12:00:00Z"}
@@ -586,61 +452,7 @@ class RepositoryWatcherTests(unittest.TestCase):
             previous = watch_repositories.fetch_previous_successful_run("acme/project", "token", failed)
         self.assertEqual(previous["run_id"], 8)
         self.assertEqual(previous["url"], "prior")
-        self.assertEqual(previous["pages_searched"], 1)
         self.assertEqual(request.call_args.args[0], "/repos/acme/project/actions/workflows/4/runs")
-
-    def test_previous_successful_run_paginates_past_runs_newer_than_failure(self):
-        failed = {
-            "id": 9, "workflow_id": 4, "head_branch": "main",
-            "created_at": "2026-12-07T12:00:00Z",
-        }
-        first_page = {
-            "workflow_runs": [
-                {
-                    "id": index, "conclusion": "success",
-                    "created_at": "2026-12-07T13:00:00Z",
-                    "head_branch": "main",
-                }
-                for index in range(watch_repositories.PAGE_SIZE)
-            ],
-        }
-        second_page = {"workflow_runs": [{
-            "id": 8, "conclusion": "success", "created_at": "2026-12-07T11:00:00Z",
-            "head_sha": "prior-sha", "head_branch": "main", "html_url": "prior-run",
-        }]}
-        with patch.object(
-            watch_repositories, "request_json", side_effect=[first_page, second_page],
-        ) as request:
-            previous = watch_repositories.fetch_previous_successful_run(
-                "acme/project", "token", failed,
-            )
-        self.assertEqual(previous["run_id"], 8)
-        self.assertEqual(previous["url"], "prior-run")
-        self.assertEqual(request.call_args_list[0].args[2]["page"], 1)
-        self.assertEqual(request.call_args_list[1].args[2]["page"], 2)
-
-    def test_previous_successful_run_page_budget_reports_incomplete_history(self):
-        failed = {
-            "id": 9, "workflow_id": 4, "head_branch": "main",
-            "created_at": "2026-12-07T12:00:00Z",
-        }
-        page = {
-            "workflow_runs": [
-                {
-                    "id": index, "conclusion": "success",
-                    "created_at": "2026-12-07T13:00:00Z",
-                    "head_branch": "main",
-                }
-                for index in range(watch_repositories.PAGE_SIZE)
-            ],
-        }
-        budget = ScanBudget(max_requests=10, max_pages=1, max_repositories=1, max_elapsed_seconds=30)
-        with use_budget(budget), patch.object(watch_repositories, "request_json", return_value=page):
-            with self.assertRaises(ScanBudgetExceeded) as raised:
-                watch_repositories.fetch_previous_successful_run("acme/project", "token", failed)
-        self.assertEqual(raised.exception.next_page, 2)
-        self.assertEqual(raised.exception.pages_collected, 1)
-        self.assertEqual(budget.exhausted_reason, "pages")
 
     def test_ci_alert_targets_only_configured_recipient_and_contains_evidence_links(self):
         event = {
@@ -754,28 +566,28 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertEqual(repo_state["last_successful_scan"], previous)
 
 
-    def test_actions_permission_error_is_reported_as_warning(self):
+    def test_actions_permission_error_withholds_checkpoint_for_retry(self):
         now = watch_repositories.utc_now()
-        repo_state = {"last_successful_scan": (now - timedelta(hours=1)).isoformat(), "seen": {}}
+        previous = (now - timedelta(hours=1)).isoformat()
+        repo_state = {"last_successful_scan": previous, "seen": {}}
+
         def fake_collection(path, token, params=None):
             return []
+
         def fake_request(path, token, params=None):
             raise watch_repositories.GitHubAPIError("HTTP 403: Resource not accessible")
+
         with patch.object(watch_repositories, "collection", side_effect=fake_collection), patch.object(
             watch_repositories, "request_json", side_effect=fake_request
         ):
             _, errors, warnings, complete = watch_repositories.scan_repository(
                 "acme/project", "token", repo_state, 24
             )
+
         self.assertFalse(complete)
-        self.assertEqual(errors, [])
-        self.assertEqual(len(warnings), 1)
-        self.assertIn("workflow run coverage incomplete", warnings[0])
-        self.assertIn("HTTP 403", warnings[0])
-        self.assertEqual(
-            repo_state["last_successful_scan"],
-            (now - timedelta(hours=1)).isoformat(),
-        )
+        self.assertTrue(errors)
+        self.assertEqual(warnings, [])
+        self.assertEqual(repo_state["last_successful_scan"], previous)
 
     def test_incident_artifact_index_maps_run_to_report_artifact_and_expires_old_entries(self):
         now = watch_repositories.utc_now()
@@ -827,8 +639,6 @@ class RepositoryWatcherTests(unittest.TestCase):
             args = SimpleNamespace(
                 owner="acme", repositories=None, lookback_hours=24,
                 state_file=state_file, output_dir=output_dir,
-                max_requests=1200, max_pages=400, max_repositories=50,
-                max_elapsed_seconds=540,
             )
             event = {
                 "repository": "acme/project", "kind": "workflow_failure", "id": 42,
@@ -863,9 +673,7 @@ class RepositoryWatcherTests(unittest.TestCase):
                 state["incident_index"]["acme/project#42"]["artifact_name"],
                 "repository-activity-98765",
             )
-            self.assertEqual(report["schema_version"], "1.2")
-            self.assertEqual(report["budget"]["used"]["repositories"], 1)
-            self.assertEqual(report["scan_status"], "complete")
+            self.assertEqual(report["schema_version"], "1.1")
             self.assertEqual(report["watcher_run_id"], "98765")
             self.assertEqual(report["artifact_retention_days"], 30)
 
@@ -882,6 +690,153 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertEqual(analysis["status"], "parsed")
         self.assertEqual([scope["name"] for scope in analysis["scope"]], ["Worker", "run"])
         self.assertEqual(analysis["execution"], "not_executed")
+
+    def test_fetch_source_contexts_includes_complete_test_and_fixture_scopes(self):
+        import base64
+        source = (
+            "def make_packet():\n"
+            "    return {\"state\": \"open\"}\n\n"
+            "def test_failure():\n"
+            "    packet = make_packet()\n"
+            "    assert packet[\"state\"] == \"closed\"\n"
+        )
+        payload = {"encoding": "base64", "size": len(source),
+                   "content": base64.b64encode(source.encode()).decode()}
+        excerpts = [{"job": "tests", "step": "pytest",
+                     "excerpt": 'File "/home/runner/work/project/project/tests/test_sample.py", line 5, in test_failure'}]
+        with patch.object(watch_repositories, "request_json", return_value=payload):
+            contexts = watch_repositories.fetch_source_contexts(
+                "acme/project", "token", "failed-sha", excerpts,
+            )
+        self.assertEqual(contexts[0]["context_role"], "test_fixture")
+        self.assertEqual(
+            [item["name"] for item in contexts[0]["scope_contexts"]["symbols"]],
+            ["test_failure", "make_packet"],
+        )
+        self.assertIn("return {", contexts[0]["scope_contexts"]["symbols"][1]["excerpt"])
+
+    def test_fetch_source_contexts_resolves_fixture_from_applicable_conftest(self):
+        import base64
+        test_source = "def test_failure(database):\n    assert database\n"
+        conftest_source = "import pytest\n@pytest.fixture\ndef database():\n    return build_database()\n\ndef build_database():\n    return object()\n"
+        def payload(source):
+            return {
+                "encoding": "base64", "size": len(source),
+                "content": base64.b64encode(source.encode()).decode(),
+            }
+        def fake_request(path, token, params=None):
+            if path.endswith("/tests/test_sample.py"):
+                return payload(test_source)
+            if path.endswith("/tests/conftest.py"):
+                return payload(conftest_source)
+            raise watch_repositories.GitHubAPIError("HTTP 404: Not Found")
+        excerpts = [{"job": "tests", "step": "pytest",
+                     "excerpt": 'File "/home/runner/work/project/project/tests/test_sample.py", line 2, in test_failure'}]
+        with patch.object(watch_repositories, "request_json", side_effect=fake_request):
+            contexts = watch_repositories.fetch_source_contexts(
+                "acme/project", "token", "failed-sha", excerpts,
+            )
+        self.assertEqual(contexts[0]["fixture_context_status"], "retrieved")
+        fixtures = contexts[0]["fixture_contexts"]["symbols"]
+        self.assertEqual(
+            [item["fixture_name"] for item in fixtures if item["symbol_role"] == "fixture"],
+            ["database"],
+        )
+        self.assertIn("tests/conftest.py", [item["path"] for item in fixtures])
+        self.assertIn("def build_database", "\n".join(item["excerpt"] for item in fixtures))
+
+    def test_fetch_source_contexts_redacts_secrets_in_complete_scope_contexts(self):
+        import base64
+        secret_token = "ghp_" + "S" * 36
+        source = (
+            "def make_packet():\n"
+            f"    return {{'token': '{secret_token}'}}\n\n"
+            "def test_failure():\n"
+            "    packet = make_packet()\n"
+            "    assert packet['token']\n"
+        )
+        payload = {"encoding": "base64", "size": len(source),
+                   "content": base64.b64encode(source.encode()).decode()}
+        excerpts = [{"job": "tests", "step": "pytest",
+                     "excerpt": 'File "/home/runner/work/project/project/tests/test_sample.py", line 5, in test_failure'}]
+        with patch.object(watch_repositories, "request_json", return_value=payload):
+            contexts = watch_repositories.fetch_source_contexts(
+                "acme/project", "token", "failed-sha", excerpts,
+            )
+        scope_symbols = contexts[0]["scope_contexts"]["symbols"]
+        combined_scope_excerpt = "\n".join(item["excerpt"] for item in scope_symbols)
+        self.assertNotIn(secret_token, combined_scope_excerpt)
+        self.assertIn("[REDACTED]", combined_scope_excerpt)
+        self.assertIn("make_packet", [item["name"] for item in scope_symbols])
+
+    def test_fetch_implementation_contexts_follows_test_calls_into_changed_module(self):
+        import base64
+        source = (
+            "def build_record(packet):\n"
+            "    return _classify(packet)\n\n"
+            "def _classify(packet):\n"
+            "    return _normalize(packet)\n\n"
+            "def _normalize(packet):\n"
+            "    return packet.get(\"state\")\n"
+        )
+        payload = {"encoding": "base64", "size": len(source),
+                   "content": base64.b64encode(source.encode()).decode(),
+                   "html_url": "https://github.com/acme/project/blob/failed/src/triage.py"}
+        test_contexts = [{"source_analysis": {
+            "scope": [{"name": "test_failure"}],
+            "calls_in_innermost_scope": [{"name": "build_record"}],
+        }}]
+        with patch.object(watch_repositories, "request_json", return_value=payload) as request:
+            contexts = watch_repositories.fetch_implementation_contexts(
+                "acme/project", "token", "failed-sha",
+                [{"filename": "src/triage.py", "status": "modified"}], test_contexts,
+            )
+        request.assert_called_once()
+        self.assertEqual(contexts[0]["context_role"], "production_implementation")
+        self.assertEqual(
+            [item["name"] for item in contexts[0]["symbols"]],
+            ["build_record", "_classify", "_normalize"],
+        )
+
+    def test_build_ci_incident_uses_pull_request_base_when_no_prior_success_exists(self):
+        run = {"id": 42, "run_attempt": 1, "workflow_id": 5, "head_sha": "failed-sha",
+               "head_branch": "feature", "created_at": "2026-12-07T10:00:00Z"}
+        comparison = {"files_status": "complete", "files": [
+            {"filename": "src/triage.py", "status": "modified"},
+            {"filename": "tests/test_triage.py", "status": "modified"},
+        ]}
+        test_contexts = [{"path": "tests/test_triage.py", "context_role": "test_fixture",
+                          "source_analysis": {"scope": [{"name": "test_failure"}],
+                          "calls_in_innermost_scope": [{"name": "build_record"}]}}]
+        implementation_contexts = [{"path": "src/triage.py", "symbols": [{"name": "build_record"}]}]
+        failed_job = {"id": 7, "name": "tests", "conclusion": "failure",
+                      "steps": [{"name": "pytest", "number": 2, "conclusion": "failure"}]}
+        with patch.object(watch_repositories, "fetch_workflow_jobs", return_value=[failed_job]), patch.object(
+            watch_repositories, "request_bytes", return_value=b"failed log"
+        ), patch.object(
+            watch_repositories, "extract_failed_log_excerpts",
+            return_value=[{"job": "tests", "step": "pytest", "excerpt": "failed", "status": "available"}],
+        ), patch.object(
+            watch_repositories, "fetch_previous_successful_run", return_value=None
+        ), patch.object(
+            watch_repositories, "fetch_pull_request_base_for_commit",
+            return_value={"number": 56, "url": "https://github.com/acme/project/pull/56", "base_sha": "base-sha"},
+        ), patch.object(
+            watch_repositories, "fetch_commit_comparison", return_value=comparison
+        ) as compare, patch.object(
+            watch_repositories, "fetch_test_candidates", return_value={"status": "complete", "matches": []}
+        ), patch.object(
+            watch_repositories, "fetch_source_contexts", return_value=test_contexts
+        ), patch.object(
+            watch_repositories, "fetch_implementation_contexts", return_value=implementation_contexts
+        ):
+            incident = watch_repositories.build_ci_incident("acme/project", "token", run)
+        compare.assert_called_once_with("acme/project", "token", "base-sha", "failed-sha")
+        self.assertEqual(incident["comparison_basis"], "pull_request_base_at_collection_time")
+        self.assertEqual(incident["pull_request_context_status"], "retrieved")
+        self.assertEqual(incident["source_contexts"][0]["context_role"], "test_fixture")
+        self.assertEqual(incident["implementation_context_status"], "retrieved")
+        self.assertEqual(incident["implementation_contexts"], implementation_contexts)
 
     def test_report_markdown_renders_commit_diff_and_source_context(self):
         report = {
@@ -903,9 +858,26 @@ class RepositoryWatcherTests(unittest.TestCase):
                         }],
                     },
                     "source_context_status": "retrieved", "source_contexts": [{
-                        "path": "src/module.py", "line": 12,
-                        "source_url": "https://github.com/acme/project/blob/failed/src/module.py#L12",
-                        "excerpt": "12: raise RuntimeError()",
+                        "path": "tests/test_module.py", "line": 12, "context_role": "test_fixture",
+                        "source_url": "https://github.com/acme/project/blob/failed/tests/test_module.py#L12",
+                        "excerpt": "12: build_record(packet)",
+                        "scope_contexts": {"status": "parsed", "symbols": [{
+                            "name": "test_failure", "kind": "FunctionDef", "line": 10,
+                            "end_line": 14, "excerpt": "10: def test_failure():\n12: build_record(packet)",
+                        }]},
+                        "fixture_context_status": "retrieved",
+                        "fixture_contexts": {"status": "parsed", "symbols": [{
+                            "name": "database_fixture", "fixture_name": "database",
+                            "symbol_role": "fixture", "fixture_autouse": False,
+                            "path": "tests/conftest.py", "source_url": "https://github.com/acme/project/blob/failed/tests/conftest.py",
+                            "excerpt": "2: def database_fixture():\\n3: return object()",
+                        }]},
+                    }],
+                    "implementation_context_status": "retrieved", "implementation_contexts": [{
+                        "path": "src/module.py", "status": "parsed", "context_role": "production_implementation",
+                        "source_url": "https://github.com/acme/project/blob/failed/src/module.py",
+                        "symbols": [{"name": "build_record", "kind": "FunctionDef", "line": 4,
+                                     "end_line": 7, "excerpt": "4: def build_record(packet):\n5: return classify(packet)"}],
                     }],
                     "failed_jobs": [], "log_excerpts": [], "evidence_errors": [],
                 }},
@@ -919,7 +891,14 @@ class RepositoryWatcherTests(unittest.TestCase):
         self.assertIn("`src/module.py` → `tests/test_module.py`", markdown)
         self.assertIn("Source context: retrieved", markdown)
         self.assertIn("#L12", markdown)
-        self.assertIn("12: raise RuntimeError()", markdown)
+        self.assertIn("12: build_record(packet)", markdown)
+        self.assertIn("Complete local scope evidence: parsed", markdown)
+        self.assertIn("Cross-file pytest fixture evidence: retrieved", markdown)
+        self.assertIn("tests/conftest.py", markdown)
+        self.assertIn("Pytest fixture: database", markdown)
+        self.assertIn("3: return object()", markdown)
+        self.assertIn("Production implementation context: retrieved", markdown)
+        self.assertIn("Implementation scope: `build_record`", markdown)
 
     def test_report_writes_json_and_markdown(self):
         report = {

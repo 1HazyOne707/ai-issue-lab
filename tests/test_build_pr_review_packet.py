@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import tempfile
 import unittest
@@ -26,7 +28,7 @@ def fixture():
     root = "/repos/acme/widget"
     pr = {"html_url":"https://github.com/acme/widget/pull/8", "url":"api/pr/8",
           "title":"Implement widget", "body":"Closes #7 and fixes tools/specs#4",
-          "state":"open", "draft":False, "merged":False, "changed_files":1,
+          "state":"open", "draft":False, "merged":False, "changed_files":1, "commits":1,
           "user":{"login":"author"}, "base":{"sha":"base","ref":"main"},
           "head":{"sha":"head","ref":"feature"}}
     file = {"filename":"src/widget.py","status":"modified","additions":2,"deletions":1,
@@ -113,6 +115,16 @@ class PRPacketTests(unittest.TestCase):
             result = client.collection("/repos/acme/widget/issues")
         self.assertEqual(len(result),101)
         self.assertEqual(seen,[1,2])
+
+    def test_main_reports_missing_token_without_traceback(self):
+        stderr = io.StringIO()
+        with patch.dict(packet.os.environ, {}, clear=True), patch(
+            "sys.argv", ["build_pr_review_packet", "--owner", "acme", "--repo", "widget", "--pr", "8"]
+        ), contextlib.redirect_stderr(stderr):
+            result = packet.main()
+        self.assertEqual(result, 1)
+        self.assertIn("PR review packet collection failed: GITHUB_TOKEN is required", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
 
     def test_api_path_rejects_absolute_url(self):
         client = packet.GitHubClient("token")

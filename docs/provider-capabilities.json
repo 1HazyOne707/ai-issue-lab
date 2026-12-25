@@ -1,7 +1,7 @@
 {
   "contract_version": "1.0",
+  "provider_version": "1.1",
   "provider_id": "ai_issue_lab",
-  "provider_version": "1.0",
   "deterministic": true,
   "model_reasoning": false,
   "default_access": "read_only",
@@ -9,12 +9,12 @@
   "providers": {
     "repository_watcher.finding_bundle": {
       "input": "watcher_finding_bundle",
-      "description": "Typed evidence and findings emitted by Repository Watcher.",
+      "description": "Legacy finding bundles, current incident claims and complete native watcher report objects; collection coverage remains explicit or unreported.",
       "read_only": true
     },
     "ci_failure_evidence.packet": {
       "input": "github_actions_failure_evidence",
-      "description": "Bounded GitHub Actions failure evidence packet.",
+      "description": "Legacy standalone GitHub Actions failure evidence packet adapter; current integration has no standalone producer.",
       "read_only": true
     },
     "issue_analyzer.report": {

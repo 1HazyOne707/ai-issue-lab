@@ -1,0 +1,94 @@
+name: Automatic historical replay selection
+on:
+  pull_request:
+    paths:
+      - 'scripts/replay_planning.py'
+      - 'scripts/execute_replay_plan.py'
+      - 'scripts/diagnose_regression.py'
+      - 'scripts/watch_repositories.py'
+      - '.github/workflows/automatic-replay-selection.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Select using historical failed run IDs only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for id in 48684049196 49360494591 48681611844 48674514070; do
+            mkdir -p "$RUNNER_TEMP/replay/$id"
+            python -m scripts.replay_planning --repository "$GITHUB_REPOSITORY" \
+              --run-id "$id" --output "$RUNNER_TEMP/replay/$id/plan.json" \
+              --snapshot-dir "$RUNNER_TEMP/replay/$id/snapshots"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: automatic-replay-inputs-${{ github.run_id }}
+          path: ${{ runner.temp }}/replay/
+          # The staged directory contains only verified tracked snapshot files.
+          include-hidden-files: true
+          if-no-files-found: error
+  experiment:
+    needs: select
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: automatic-replay-inputs-${{ github.run_id }}
+          path: ${{ runner.temp }}/replay
+      - name: Run selected experiment without API credentials
+        run: |
+          mkdir -p "$RUNNER_TEMP/diagnoses"
+          for id in 48684049196 48681611844 48674514070; do
+            python -m scripts.execute_replay_plan --trusted-runner \
+              --plan "$RUNNER_TEMP/replay/$id/plan.json" --snapshots "$RUNNER_TEMP/replay/$id/snapshots" \
+              --output "$RUNNER_TEMP/diagnoses/$id.json"
+          done
+          cp "$RUNNER_TEMP/replay/49360494591/plan.json" "$RUNNER_TEMP/diagnoses/49360494591.json"
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          folder = Path(os.environ["RUNNER_TEMP"]) / "diagnoses"
+          report = json.loads((folder / "48684049196.json").read_text())
+          assert report["replay_plan"]["repaired_run_id"] == 48684261700
+          assert {c["diagnosis"] for c in report["cases"]} == {
+              "implementation_change_isolates_failure", "test_change_isolates_failure"}
+          assert len(report["cases"]) == 2
+          assert all(len(c["isolated_hunks"]) == 1 for c in report["cases"])
+          dependency = json.loads((folder / "49360494591.json").read_text())
+          assert dependency["status"] == "dependency_failure_supported"
+          assert dependency["causal_replay"] == "not_executed"
+          assert {c["module"] for c in dependency["cases"]} == {"pytest"}
+          assert len(dependency["cases"]) == 2
+          for run_id, count in [(48681611844, 1), (48674514070, 2)]:
+              report = json.loads((folder / f"{run_id}.json").read_text())
+              assert len(report["cases"]) == count
+              assert all(c["diagnosis"] == "test_change_isolates_failure" for c in report["cases"]), report["cases"]
+              assert all(len(c["isolated_hunks"]) == 1 for c in report["cases"]), report["cases"]
+              print(json.dumps({"run": run_id, "cases": [
+                  {"test": c["test_id"], "diagnosis": c["diagnosis"], "clock": c["clock_used"],
+                   "hunks": c["isolated_hunks"]} for c in report["cases"]]}))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: automatically-selected-diagnosis-${{ github.run_id }}
+          path: ${{ runner.temp }}/diagnoses/
+          if-no-files-found: error

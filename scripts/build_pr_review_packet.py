@@ -1,15 +1,20 @@
 """Read-only, evidence-linked GitHub pull-request packet collector."""
 from __future__ import annotations
-import argparse, json, os, re
+import argparse, json, os, re, sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit, parse_qs
 from urllib.request import Request, urlopen
 
 API = "https://api.github.com"
 PAGE_SIZE = 100
+# GitHub REST PR endpoints, documented for API version 2022-11-28.
+# https://docs.github.com/en/rest/pulls/pulls#list-commits-on-a-pull-request
+# https://docs.github.com/en/rest/pulls/pulls#list-pull-requests-files
+PR_COMMIT_LIMIT = 250
+PR_FILE_LIMIT = 3000
 CLOSING = re.compile(r"\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\s+(?:(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+))?#(?P<number>[1-9]\d*)\b", re.I)
 HEADING = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$")
 
@@ -106,6 +111,117 @@ def source_records(kind: str, items: list[dict[str, Any]], fallback: str) -> lis
         records.append(record)
     return records
 
+def collection_coverage(items: list[dict[str, Any]], declared: Any,
+                        identity: str, api_limit: int) -> dict[str, Any]:
+    """Corroborate metadata against unique returned identities, not row count alone."""
+    values = [x.get(identity) for x in items]
+    valid = [x for x in values if isinstance(x, str) and x.strip()]
+    missing = len(values) - len(valid)
+    unique = len(set(valid))
+    duplicates = len(valid) - unique
+    reported = isinstance(declared, int) and not isinstance(declared, bool) and declared >= 0
+    at_limit = len(items) >= api_limit
+    if not reported:
+        reason = "reported_count_missing_or_invalid"
+    elif missing:
+        reason = "missing_identity"
+    elif duplicates:
+        reason = "duplicate_identity"
+    elif len(items) > api_limit:
+        reason = "documented_endpoint_limit_exceeded"
+    elif unique != declared:
+        reason = "documented_endpoint_limit_reached" if at_limit and unique < declared else "count_mismatch"
+    else:
+        reason = "matched"
+    return {"complete": reason == "matched", "reason": reason,
+            "unique_count": unique, "missing_identity_count": missing,
+            "duplicate_identity_count": duplicates, "at_api_limit": at_limit}
+
+
+def revision_identity(payload: Any) -> tuple[Any, Any]:
+    if not isinstance(payload, dict):
+        return None, None
+    return tuple(payload.get(key, {}).get("sha") if isinstance(payload.get(key), dict) else None
+                 for key in ("base", "head"))
+
+
+def file_revision_refs(file: dict[str, Any]) -> list[str]:
+    # Use only commit references actually supplied by the GitHub API.
+    # The file's own "sha" is a blob hash, not a commit hash.
+    refs = set()
+    for field in ("blob_url", "raw_url", "contents_url"):
+        value = file.get(field)
+        if not isinstance(value, str):
+            continue
+        try:
+            parsed = urlsplit(value)
+            if parsed.scheme != "https":
+                continue
+            parts = parsed.path.split("/")
+            if parsed.netloc == "github.com" and len(parts) >= 6 and parts[3] in ("blob", "raw"):
+                ref = parts[4]
+            elif parsed.netloc == "api.github.com" and parsed.path.startswith("/repos/"):
+                refs.update(ref.lower() for ref in parse_qs(parsed.query).get("ref", [])
+                            if re.fullmatch(r"[0-9a-fA-F]{40}", ref))
+                continue
+            else:
+                continue
+        except ValueError:
+            continue
+        if re.fullmatch(r"[0-9a-fA-F]{40}", ref):
+            refs.add(ref.lower())
+    return sorted(refs)
+
+
+def check_snapshot(client: GitHubClient, path: str, base_sha: str, head_sha: str,
+                   files: list[dict[str, Any]], commits: list[dict[str, Any]]) -> dict[str, Any]:
+    reasons, file_observations = [], []
+    initial = {"base_sha": base_sha, "head_sha": head_sha}
+    final = None
+    recheck_error = None
+    try:
+        last_base, last_head = revision_identity(client.get(path))
+        if not isinstance(last_base, str) or not last_base or not isinstance(last_head, str) or not last_head:
+            raise GitHubAPIError("Closing PR metadata missing base/head SHA")
+        final = {"base_sha": last_base, "head_sha": last_head}
+        if final != initial:
+            reasons.append("metadata_revision_changed")
+    except (GitHubAPIError, ValueError) as exc:
+        recheck_error = str(exc)
+        reasons.append("metadata_recheck_unavailable")
+    # Full commit hashes allow corroboration of the API's head-side references.
+    # Older caller-provided symbolic identities can only be compared as supplied.
+    immutable_head = isinstance(head_sha, str) and bool(re.fullmatch(r"[0-9a-fA-F]{40}", head_sha))
+    for file in files:
+        observed = file_revision_refs(file)
+        row = {"filename": file.get("filename"), "reported_commit_refs": observed,
+               "status": "not_checked"}
+        if file.get("status") == "removed":
+            # Deleted files may legitimately point to the previous revision.
+            row["status"] = "removed_reference_not_head_bound"
+        elif immutable_head:
+            if not observed:
+                row["status"] = "file_revision_unavailable"
+            elif any(ref != head_sha.lower() for ref in observed):
+                row["status"] = "file_revision_mismatch"
+            else:
+                row["status"] = "head_reference_matches"
+            if row["status"] in ("file_revision_unavailable", "file_revision_mismatch") and row["status"] not in reasons:
+                reasons.append(row["status"])
+        file_observations.append(row)
+    head_returned = None
+    if immutable_head:
+        head_returned = any(isinstance(x.get("sha"), str) and x["sha"].lower() == head_sha.lower() for x in commits)
+        if not head_returned:
+            reasons.append("head_commit_not_returned")
+    return {"status": "incomplete" if reasons else "observed_stable",
+            "initial": initial, "final": final, "reasons": reasons,
+            "metadata_recheck_error": recheck_error, "head_commit_returned": head_returned,
+            "file_observations": file_observations,
+            "note": "Two metadata observations and available head-side references; not an atomic snapshot. "
+                    "Transient changes, base-side patch identity, and removed-file provenance may remain unobserved."}
+
+
 def collect_packet(client: GitHubClient, owner: str, repo: str, number: int) -> dict[str, Any]:
     validate_target(owner, repo, number)
     root = f"/repos/{owner}/{repo}"
@@ -132,8 +248,11 @@ def collect_packet(client: GitHubClient, owner: str, repo: str, number: int) -> 
                 "title": issue["title"], "state": issue.get("state"), "body": issue.get("body") or "",
                 **acceptance_criteria(issue.get("body") or "")})
         except (GitHubAPIError, ValueError) as exc: issue_errors.append({"reference": ref["reference"], "url": ref["url"], "error": str(exc)})
+    snapshot = check_snapshot(client, f"{root}/pulls/{number}", base_sha, head_sha, files, commits)
     declared = pr.get("changed_files")
-    file_count_ok = isinstance(declared, int) and declared == len(files)
+    declared_commits = pr.get("commits")
+    file_coverage = collection_coverage(files, declared, "filename", PR_FILE_LIMIT)
+    commit_coverage = collection_coverage(commits, declared_commits, "sha", PR_COMMIT_LIMIT)
     missing = [x.get("filename") for x in files if not isinstance(x.get("patch"), str)]
     file_records = [{k: x.get(k) for k in ("filename", "status", "additions", "deletions", "changes",
         "previous_filename", "blob_url", "raw_url", "contents_url", "patch")} | {"patch_available": isinstance(x.get("patch"), str)} for x in files]
@@ -141,13 +260,32 @@ def collect_packet(client: GitHubClient, owner: str, repo: str, number: int) -> 
         "message": (x.get("commit") or {}).get("message") or "", "author": user_login(x.get("author")),
         "committer": user_login(x.get("committer")), "committed_at": ((x.get("commit") or {}).get("committer") or {}).get("date")}
         for x in commits]
-    completeness = {"pr_metadata": True, "changed_file_list": file_count_ok, "changed_file_count_reported": declared,
-        "changed_file_count_returned": len(files), "github_300_file_api_limit_reached": len(files) >= 300 and not file_count_ok,
-        "patches": not missing, "files_without_patch": missing, "commits": True, "reviews": True,
-        "inline_review_comments": True, "pr_discussion_comments": True, "check_runs": checks["complete"],
-        "combined_status": statuses["complete"], "linked_issues": not issue_errors, "linked_issue_errors": issue_errors}
-    complete = all(v for k, v in completeness.items() if isinstance(v, bool) and k != "github_300_file_api_limit_reached")
-    complete = complete and not completeness["github_300_file_api_limit_reached"]
+    completeness = {"snapshot_consistent": snapshot["status"] == "observed_stable", "pr_metadata": True,
+        "changed_file_list": file_coverage["complete"], "changed_file_count_reported": declared,
+        "changed_file_count_returned": len(files), "changed_file_unique_count": file_coverage["unique_count"],
+        "changed_file_missing_identity_count": file_coverage["missing_identity_count"],
+        "changed_file_duplicate_identity_count": file_coverage["duplicate_identity_count"],
+        "changed_file_coverage_reason": file_coverage["reason"],
+        "github_3000_file_api_limit_reached": file_coverage["at_api_limit"],
+        # Retain the deprecated 1.0 key for existing consumers; 300 is not a
+        # GitHub PR file limit and this field must never indicate truncation.
+        "github_300_file_api_limit_reached": False,
+        "patches": not missing, "files_without_patch": missing,
+        "commits": commit_coverage["complete"], "commit_count_reported": declared_commits,
+        "commit_count_returned": len(commits), "commit_unique_count": commit_coverage["unique_count"],
+        "commit_missing_identity_count": commit_coverage["missing_identity_count"],
+        "commit_duplicate_identity_count": commit_coverage["duplicate_identity_count"],
+        "commit_coverage_reason": commit_coverage["reason"],
+        "github_250_commit_api_limit_reached": commit_coverage["at_api_limit"],
+        "reviews": True, "inline_review_comments": True, "pr_discussion_comments": True,
+        "check_runs": checks["complete"], "combined_status": statuses["complete"],
+        "linked_issues": not issue_errors, "linked_issue_errors": issue_errors}
+    # Endpoint-limit flags are informational: exactly 250/3000 corroborated
+    # unique rows may be complete. They are not independent evidence categories.
+    required = ("snapshot_consistent", "pr_metadata", "changed_file_list", "patches", "commits", "reviews",
+                "inline_review_comments", "pr_discussion_comments", "check_runs",
+                "combined_status", "linked_issues")
+    complete = all(completeness[key] for key in required)
     return {"schema_version": "1.0", "packet_type": "github_pull_request_evidence",
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "assessment": {"status": "not_performed", "note": "Evidence only; no correctness, security, or quality verdict has been produced."},
@@ -156,9 +294,10 @@ def collect_packet(client: GitHubClient, owner: str, repo: str, number: int) -> 
             "api_url": pr.get("url"), "base_sha": base_sha, "head_sha": head_sha},
         "pull_request": {k: pr.get(k) for k in ("title", "body", "state", "draft", "merged", "created_at",
             "updated_at", "merged_at", "additions", "deletions")} | {"author": user_login(pr.get("user")),
-            "base_ref": pr["base"].get("ref"), "head_ref": pr["head"].get("ref"), "changed_files_reported": declared},
+            "base_ref": pr["base"].get("ref"), "head_ref": pr["head"].get("ref"), "changed_files_reported": declared, "commits_reported": declared_commits},
         "requirements": {"linked_issue_references": refs, "linked_issues": issues,
             "acceptance_criteria": [{"issue": i["reference"], "url": i["url"], "criterion": c} for i in issues for c in i["acceptance_criteria"]]},
+        "snapshot": snapshot,
         "changed_files": file_records, "commits": commit_records,
         "ci": {"head_sha": head_sha, "check_runs": checks, "combined_status": statuses},
         "discussion": {"reviews": source_records("review", reviews, pr.get("html_url", "")),
@@ -172,7 +311,18 @@ def render_markdown(packet: dict[str, Any]) -> str:
         f"- Repository: {s['repository']}", f"- Base SHA: {s['base_sha']}", f"- Head SHA: {s['head_sha']}",
         f"- Generated: {packet['generated_at']}", f"- Evidence complete: **{c['complete']}**", "",
         "> Evidence only. Contributor code was not executed; no review verdict was produced.", "", "## Completeness", ""]
-    out.extend(f"- {k}: {v}" for k, v in c.items() if k not in {"complete", "files_without_patch", "linked_issue_errors"})
+    out.extend(f"- {k}: {v}" for k, v in c.items() if k not in {"complete", "files_without_patch", "linked_issue_errors", "github_300_file_api_limit_reached"})
+    if "snapshot" in packet:
+        snapshot = packet["snapshot"]
+        out.extend(["", "## Snapshot consistency", f"- Status: {snapshot['status']}",
+                    f"- Initial revision: {snapshot['initial']}", f"- Closing revision: {snapshot['final']}",
+                    f"- Reasons: {', '.join(snapshot['reasons']) or 'none observed'}",
+                    f"- {snapshot['note']}"])
+        if snapshot["metadata_recheck_error"]:
+            out.append(f"- Closing metadata unavailable: {snapshot['metadata_recheck_error']}")
+        for file in snapshot["file_observations"]:
+            if file["status"] in ("file_revision_mismatch", "file_revision_unavailable"):
+                out.append(f"- {file['filename']}: {file['status']} ({file['reported_commit_refs']})")
     for i in packet["requirements"]["linked_issues"]:
         out.extend(["", f"## [{i['reference']}]({i['url']}) — {i['title']}", f"- State: {i.get('state')}"])
         out.extend([f"- Acceptance criterion: {x}" for x in i["acceptance_criteria"]] or ["- No criteria bullets found under recognized headings."])
@@ -183,7 +333,14 @@ def render_markdown(packet: dict[str, Any]) -> str:
         if x.get("blob_url"): out.append(f"- Source: {x['blob_url']}")
         out.extend(["", "~~~diff", x["patch"], "~~~"] if x["patch_available"] else ["- Patch unavailable (binary, oversized, or omitted)."])
     out.extend(["", "## Commits", ""])
-    out.extend([f"- [{x['sha'][:12]}]({x['url']}) — {(x['message'].splitlines() or ['(no message)'])[0]}" for x in packet["commits"]] or ["- None returned."])
+    if not packet["commits"]:
+        out.append("- None returned.")
+    for x in packet["commits"]:
+        sha = x.get("sha")
+        label = sha[:12] if isinstance(sha, str) and sha.strip() else "commit identity unavailable"
+        if x.get("url"):
+            label = f"[{label}]({x['url']})"
+        out.append(f"- {label} — {(x['message'].splitlines() or ['(no message)'])[0]}")
     out.extend(["", "## CI evidence", f"- Combined status: {packet['ci']['combined_status']['state']}"])
     out.extend(f"- [{x.get('name')}]({x.get('details_url')}) — {x.get('status')} / {x.get('conclusion')}" for x in packet["ci"]["check_runs"]["items"])
     out.extend(f"- [{x.get('context')}]({x.get('target_url')}) — {x.get('state')}" for x in packet["ci"]["combined_status"]["items"])
@@ -219,8 +376,12 @@ def main() -> int:
     parser.add_argument("--output-dir", type=Path, default=Path("pr-review-packet"))
     args = parser.parse_args()
     if args.pr is None: parser.error("--pr or PR_NUMBER is required")
-    packet = collect_packet(GitHubClient(os.getenv("GITHUB_TOKEN", "")), args.owner, args.repo, args.pr)
-    paths = write_packet(packet, args.output_dir)
+    try:
+        packet = collect_packet(GitHubClient(os.getenv("GITHUB_TOKEN", "")), args.owner, args.repo, args.pr)
+        paths = write_packet(packet, args.output_dir)
+    except (GitHubAPIError, OSError, ValueError) as exc:
+        print(f"PR review packet collection failed: {exc}", file=sys.stderr)
+        return 1
     print(f"Wrote {paths[0]} and {paths[1]}")
     print(f"Evidence collection complete: {packet['completeness']['complete']}")
     return 0

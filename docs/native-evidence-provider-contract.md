@@ -1,90 +1,67 @@
 # Native evidence-provider contract
 
-Contract version: **1.0**  
-Provider: `ai_issue_lab`  
-Access: **read-only**  
-Execution: deterministic adapters; no model reasoning, inference service, or collection side effects.
+Envelope version **1.0**, provider implementation **1.1**. Local deterministic,
+read-only JSON adapter; no model reasoning, inference service, collection,
+network, filesystem, subprocess, GitHub mutation, or notification.
 
-## Boundary
+`scripts.provider_contract.adapt_result(native_object)` accepts already-collected
+native JSON and returns the envelope in `schemas/provider-result.schema.json`.
+`discover_capabilities()` returns the static manifest published as
+`docs/provider-capabilities.json`. A registered input family is not evidence
+that a producer is installed, ran successfully, or established causality.
 
-```text
-Existing deterministic skills
-  ├─ Repository Watcher finding bundle
-  ├─ CI failure evidence packet
-  ├─ Issue Analyzer report
-  ├─ Pull-request evidence packet
-  └─ Structured triage record
-             │
-             ▼
-      provider_contract.adapt_result
-             │
-             ▼
-   versioned provider-result envelope
-             │
-             ▼
-       native Tess consumer
-```
-
-This first contract slice is an adapter boundary, not a new collector or a Tess integration. It wraps producer output and preserves the complete native object in `source_payload`. It does not rewrite producer evidence, resolve missing references, infer causality, upgrade native schemas, or claim a producer is complete when that producer did not report coverage.
-
-## Capability discovery
-
-Call `scripts.provider_contract.discover_capabilities()` to obtain the versioned capability manifest. The same manifest is published as `docs/provider-capabilities.json`.
-
-The manifest identifies each supported input family, read-only status, deterministic execution, and the absence of model reasoning and write capabilities. It is a static registry, not runtime plugin discovery or proof that an upstream collector ran successfully.
-
-## Supported native inputs
-
-| Provider skill ID | Native discriminator | Native version |
+| Skill ID | Native input | Supported native versions |
 |---|---|---|
-| `repository_watcher.finding_bundle` | evidence + observations + interpretations + recommendations | 1.0 |
-| `ci_failure_evidence.packet` | `packet_type=github_actions_failure_evidence` | 1.0 |
-| `issue_analyzer.report` | `source` + `issue` | 1.1 |
-| `pull_request_evidence.packet` | `packet_type=github_pull_request_evidence` | 1.0 |
-| `structured_triage.record` | `record_type=github_work_item_triage` | 1.0 |
+| repository_watcher.finding_bundle | Legacy evidence/observations/interpretations/recommendations; current exact evidence + claims from build_incident_findings; current watch-report events/errors/warnings/discovery_errors/repositories/owner/generated_at | Legacy 1.0, watcher 1.1, exact incident findings unversioned |
+| ci_failure_evidence.packet | Legacy github_actions_failure_evidence packet | 1.0; reader retained, no standalone producer in current integration |
+| issue_analyzer.report | source + issue | 1.0, legacy 1.1 |
+| pull_request_evidence.packet | github_pull_request_evidence | 1.0 |
+| structured_triage.record | github_work_item_triage | 1.0 |
 
-The adapter identifies the native format and retains its native schema version. Unknown formats fail closed with `ProviderContractError`.
+Explicit packet/record discriminators must be recognized; conflicting
+discriminators, malformed source/revision/identity fields, invalid provided
+timezone timestamps, unsupported declared native versions and non-JSON data
+fail closed. A missing native version remains null for legacy explicit marker
+compatibility or the known unversioned incident findings. The adapter does not
+upgrade native payloads.
 
-## Result envelope
+## Identity, collection and evidence
 
-See `schemas/provider-result.schema.json` for the JSON Schema. Important fields:
+Source repository/revision/subject fields are taken from explicit native
+source data. A current watch report exposes a watcher run ID and a repository
+only when exactly one was named. A current incident finding bundle exposes a
+repository only when all available evidence records explicitly agree. Missing
+or mixed identities remain absent; no run ID, attempt, revision or artifact is
+inferred from a URL or event contents. Explicit run attempt and artifact ID
+participate in investigation/result identity. If the producer omitted them,
+they remain absent; distinct payload digests do not prove distinct attempts.
 
-- `contract_version`: envelope version, independent of native producer schema versions.
-- `provider`: provider and skill identity/version.
-- `identity.repository`: repository identity when present in the producer source.
-- `identity.revision`: exact source revision fields supplied by the producer (for example PR base/head SHAs). Missing revisions remain absent.
-- `identity.investigation_id`: deterministic and source-bound when repository, revision, or subject identity is available; otherwise null rather than inventing an investigation identity.
-- `identity.result_id`: deterministic SHA-256-derived identifier that includes the complete native payload digest, so distinct outputs remain distinct.
-- `collection.status`: `complete`, `partial`, `unavailable`, or `not_reported`. The adapter only normalizes explicit producer coverage; it does not infer success from empty error lists or nonempty data.
-- `collection.collected_at`: producer `generated_at`, explicitly labeled as such. This is not represented as the time Tess consumed the result.
-- `evidence_semantics`: explicitly states that the adapter did not interpret evidence or establish causality.
-- `source_payload`: the full native producer object, unchanged.
+A strict canonical JSON snapshot and full SHA-256 digest bind the complete
+native object. Caller mutation after adaptation and mutation of separate
+coverage details do not alter that snapshot. This is JSON data, not an
+immutable runtime object or a cryptographic authenticity assertion; downstream
+consumers must verify the digest and trust boundary before using an envelope.
 
-The current schema deliberately leaves timestamps and repository/revision identity optional where native producers do not supply them. It does not manufacture an investigation timestamp or revision.
+Only explicit recognized coverage is normalized. PR boolean complete true/false
+maps complete/partial; absent/null/unrecognized values remain not_reported.
+CI recognizes explicit status or partial=true. Issue Analyzer recognizes its
+explicit collection status, not relationship counts. Current watcher reports
+retain errors/warnings/discovery_errors, but those lists alone do not establish
+a collection status. Incident findings and triage coverage remain unreported
+unless the native contract explicitly states one of the recognized statuses.
+Producer-generated timestamps must be timezone-aware; absent timestamps remain
+null. No consumer time is fabricated.
 
-## Compatibility and failure behavior
+Triage recommendations remain recommendations; source evidence is retained as
+provided, not verified by the adapter. No actions are promoted, performed or
+authorized. The original provider-contract tests remain unchanged.
 
-- Contract version and native skill schema version are separate.
-- Unsupported native formats fail closed; they are not silently treated as empty results.
-- Missing source identity remains null/absent.
-- Missing collection coverage becomes `not_reported`, not `complete`.
-- PR packet completeness maps to complete/partial based only on its explicit boolean.
-- Issue Analyzer coverage is mapped only when its collection status contains a recognized status.
-- CI packet coverage uses an explicit recognized status or its explicit `partial` flag; otherwise it remains `not_reported`.
-- Watcher finding bundles and triage records do not currently expose a common top-level collection status, so their adapter status remains `not_reported`.
-- Native payload is retained to avoid lossy conversion and allow later version-specific consumers.
+## Verification boundaries
 
-## Security and authority
-
-The adapter has no network, filesystem, subprocess, GitHub mutation, or notification code. It accepts an already-collected JSON object and returns a new JSON-compatible object. It does not add write capabilities. Triage recommendations remain recommendations; they do not become actions or verified outcomes.
-
-## Explicitly not established by this change
-
-- Runtime discovery or negotiation with Tess.
-- Tess-side schema validation, provenance retention, or state isolation.
-- A real end-to-end Tess investigation.
-- Uniform timestamp, repository identity, or revision availability across every producer.
-- Compatibility with future producer schemas that have not been added to the registry and tests.
-- Runtime correctness of upstream collectors.
-
-Those require the native consumer boundary and a separate integration test with the actual Tess source/runtime.
+Current integration `7064b8736c3274b479dd7106f5e13e62355aec5d` is the tested
+producer source tree. Main `01c7cb286aa9b4fac15768eb5874cc70c34f6dd7` differs
+and has no current evidence.py; do not infer main runtime qualification.
+No Tess integration, private runtime code, external decision authority,
+live upstream collection or paid CI has been tested. Consumer validation,
+provenance retention and independent full native Tess investigation remain
+separate acceptance work.

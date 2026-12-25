@@ -1,0 +1,4 @@
+[
+  {"test_file":"tests/test_build_triage.py","test_id":"test_build_triage.BuildTriageTests.test_issue_closing_reference_is_preserved_but_not_resolved","expected_signature":"IndexError: list index out of range"},
+  {"test_file":"tests/test_build_triage.py","test_id":"test_build_triage.BuildTriageTests.test_unresolved_linked_issue_error_is_not_treated_as_closed","expected_signature":"AssertionError: 'open' != 'unresolved'"}
+]

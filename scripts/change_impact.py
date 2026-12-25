@@ -22,6 +22,22 @@ def _location(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _location_key(location: dict[str, Any]) -> tuple[str, int, int]:
+    return (location.get("path") or "", location.get("line") or 0,
+            location.get("end_line") or 0)
+
+
+def _locations(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # Keep every candidate location; do not select a winning identity.
+    return sorted((_location(item) for item in items), key=_location_key)
+
+
+def _location_keys(value: dict[str, Any] | list[dict[str, Any]] | None):
+    if isinstance(value, list):
+        return tuple(_location_key(location) for location in value)
+    return (_location_key(value),) if value is not None else ()
+
+
 def _compare_symbols(before: list[dict[str, Any]], after: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], set[str], set[str], bool]:
     before_groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     after_groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
@@ -44,8 +60,8 @@ def _compare_symbols(before: list[dict[str, Any]], after: list[dict[str, Any]]) 
             changes.append({
                 "classification": "ambiguous_symbol_identity",
                 "kind": key[0], "qualified_name": key[1],
-                "before": [_location(item) for item in left],
-                "after": [_location(item) for item in right],
+                "before": _locations(left),
+                "after": _locations(right),
                 "certainty": "unknown",
             })
             changed_before.update(item["id"] for item in left)
@@ -139,8 +155,8 @@ def _compare_symbols(before: list[dict[str, Any]], after: list[dict[str, Any]]) 
             changes.append({
                 "classification": "ambiguous_rename_or_relocation",
                 "definition_fingerprint": fingerprint,
-                "before": [_location(item) for item in olds],
-                "after": [_location(item) for item in news],
+                "before": _locations(olds),
+                "after": _locations(news),
                 "certainty": "unknown",
             })
             changed_before.update(item["id"] for item in olds)
@@ -174,8 +190,9 @@ def _compare_symbols(before: list[dict[str, Any]], after: list[dict[str, Any]]) 
     changes.sort(key=lambda item: (
         item["classification"], item.get("qualified_name", ""),
         item.get("before_name", ""), item.get("after_name", ""),
-        (item.get("before") or {}).get("path", ""),
-        (item.get("after") or {}).get("path", ""),
+        _location_keys(item.get("before")),
+        _location_keys(item.get("after")),
+        item.get("definition_fingerprint", ""),
     ))
     return changes, changed_before, changed_after, missing_fingerprints
 
@@ -418,6 +435,12 @@ def build_change_impact(
     unresolved_count = before_unresolved + after_unresolved
     ambiguous_count = before_ambiguous + after_ambiguous
     unknown_impact = []
+    ambiguous_symbols = sum(change["classification"] in {
+        "ambiguous_symbol_identity", "ambiguous_rename_or_relocation",
+    } for change in symbol_changes)
+    if ambiguous_symbols:
+        unknown_impact.append({"reason": "ambiguous_symbol_identity",
+                               "count": ambiguous_symbols, "scope": "symbol_identity"})
     if missing_fingerprints:
         unknown_impact.append({"reason": "symbol_fingerprints_unavailable", "scope": "symbol_content"})
     if any(value != "verified" for record in input_provenance.values() for value in record.values()):
