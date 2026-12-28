@@ -47,7 +47,7 @@
         "1HazyOne707/tracer-tree:pull_request:7208457087:2026-12-23T20:06:08Z": "2026-12-23T20:11:00.840382+00:00",
         "1HazyOne707/tracer-tree:issue_comment:8007034593:2026-12-23T20:06:08Z": "2026-12-23T20:11:01.916304+00:00"
       },
-      "last_successful_scan": "2026-12-28T02:22:37.755198+00:00"
+      "last_successful_scan": "2026-12-28T10:08:03.544078+00:00"
     },
     "1HazyOne707/ai-issue-lab": {
       "seen": {
@@ -354,7 +354,7 @@
         "1HazyOne707/ai-issue-lab:pull_request:7223719978:2026-12-23T18:47:45Z": "2026-12-23T20:11:06.658841+00:00",
         "1HazyOne707/ai-issue-lab:pull_request:6934602372:2026-12-25T20:25:45Z": "2026-12-25T23:52:51.831792+00:00"
       },
-      "last_successful_scan": "2026-12-28T02:22:39.486210+00:00"
+      "last_successful_scan": "2026-12-28T10:08:05.817024+00:00"
     },
     "1HazyOne707/ios-spacy-wheels": {
       "seen": {
@@ -388,7 +388,7 @@
         "1HazyOne707/ios-spacy-wheels:pull_request:6908345226:2026-12-09T23:42:16Z": "2026-12-10T07:40:35.712785+00:00",
         "1HazyOne707/ios-spacy-wheels:pull_request:7165243607:2026-12-21T19:54:24Z": "2026-12-22T00:42:34.843089+00:00"
       },
-      "last_successful_scan": "2026-12-28T02:22:33.223889+00:00"
+      "last_successful_scan": "2026-12-28T10:07:58.244448+00:00"
     },
     "1HazyOne707/github-showcase": {
       "seen": {
@@ -446,7 +446,7 @@
         "1HazyOne707/github-showcase:issue_comment:7530791576:2026-12-08T20:47:57Z": "2026-12-09T04:19:24.193777+00:00",
         "1HazyOne707/github-showcase:issue_comment:7530792107:2026-12-08T20:47:58Z": "2026-12-09T04:19:24.193798+00:00"
       },
-      "last_successful_scan": "2026-12-28T02:22:43.391652+00:00"
+      "last_successful_scan": "2026-12-28T10:08:10.515459+00:00"
     },
     "1HazyOne707/Codex-Garden": {
       "seen": {
@@ -455,11 +455,11 @@
         "1HazyOne707/Codex-Garden:workflow_failure:48165285568:2026-12-08T21:27:05Z": "2026-12-09T04:19:04.884890+00:00",
         "1HazyOne707/Codex-Garden:workflow_failure:48164928002:2026-12-08T21:25:23Z": "2026-12-09T04:19:04.884895+00:00"
       },
-      "last_successful_scan": "2026-12-28T02:22:42.043691+00:00"
+      "last_successful_scan": "2026-12-28T10:08:08.642863+00:00"
     },
     "1HazyOne707/xyops": {
       "seen": {},
-      "last_successful_scan": "2026-12-28T02:22:46.064908+00:00"
+      "last_successful_scan": "2026-12-28T10:08:13.172700+00:00"
     },
     "1HazyOne707/1HazyOne707": {
       "seen": {
@@ -470,66 +470,66 @@
         "1HazyOne707/1HazyOne707:workflow_failure:28300085142:2026-12-07T08:18:14Z": "2026-12-07T21:07:40.480845+00:00",
         "1HazyOne707/1HazyOne707:pull_request:6839982572:2026-12-08T21:06:59Z": "2026-12-09T04:19:28.794711+00:00"
       },
-      "last_successful_scan": "2026-12-28T02:22:35.457183+00:00"
+      "last_successful_scan": "2026-12-28T10:08:00.884443+00:00"
     },
     "1HazyOne707/neocarta": {
       "seen": {},
-      "last_successful_scan": "2026-12-28T02:22:47.089101+00:00"
+      "last_successful_scan": "2026-12-28T10:08:14.562715+00:00"
     },
     "1HazyOne707/verl": {
       "seen": {},
-      "last_successful_scan": "2026-12-28T02:22:48.103016+00:00"
+      "last_successful_scan": "2026-12-28T10:08:15.993364+00:00"
     },
     "1HazyOne707/holmesgpt": {
       "seen": {},
-      "last_successful_scan": "2026-12-28T02:22:50.426317+00:00"
+      "last_successful_scan": "2026-12-28T10:08:18.774767+00:00"
     },
     "1HazyOne707/llm-graph-builder": {
       "seen": {},
-      "last_successful_scan": "2026-12-28T02:22:51.428644+00:00"
+      "last_successful_scan": "2026-12-28T10:08:20.172753+00:00"
     },
     "1HazyOne707/neo4j-graphrag-python": {
       "seen": {},
-      "last_successful_scan": "2026-12-28T02:22:52.443104+00:00"
+      "last_successful_scan": "2026-12-28T10:08:21.517517+00:00"
     },
     "1HazyOne707/homelab-monitor": {
       "seen": {},
-      "last_successful_scan": "2026-12-28T02:22:53.473993+00:00"
+      "last_successful_scan": "2026-12-28T10:08:22.889806+00:00"
     },
     "1HazyOne707/Hello-World": {
       "seen": {},
-      "last_successful_scan": "2026-12-28T02:22:54.445324+00:00"
+      "last_successful_scan": "2026-12-28T10:08:24.313971+00:00"
     },
     "1HazyOne707/rdflib-neo4j": {
       "seen": {},
-      "last_successful_scan": "2026-12-28T02:22:55.559138+00:00"
+      "last_successful_scan": "2026-12-28T10:08:25.828055+00:00"
     },
     "1HazyOne707/quartermaster": {
       "seen": {},
-      "last_successful_scan": "2026-12-28T02:22:56.589186+00:00"
+      "last_successful_scan": "2026-12-28T10:08:27.235082+00:00"
     },
     "1HazyOne707/quicksave": {
       "seen": {},
-      "last_successful_scan": "2026-12-28T02:22:57.590133+00:00"
+      "last_successful_scan": "2026-12-28T10:08:28.648222+00:00"
     },
     "1HazyOne707/agent-memory": {
       "seen": {},
-      "last_successful_scan": "2026-12-28T02:22:58.651467+00:00"
+      "last_successful_scan": "2026-12-28T10:08:30.021319+00:00"
     },
     "1HazyOne707/console": {
       "seen": {},
-      "last_successful_scan": "2026-12-28T02:22:59.606589+00:00"
+      "last_successful_scan": "2026-12-28T10:08:31.378628+00:00"
     },
     "1HazyOne707/giselle": {
       "seen": {},
-      "last_successful_scan": "2026-12-28T02:23:00.714945+00:00"
+      "last_successful_scan": "2026-12-28T10:08:32.749342+00:00"
     },
     "1HazyOne707/verl-recipe": {
       "seen": {},
-      "last_successful_scan": "2026-12-28T02:23:01.781075+00:00"
+      "last_successful_scan": "2026-12-28T10:08:34.125629+00:00"
     }
   },
-  "last_scan_at": "2026-12-28T02:23:02.813299+00:00",
+  "last_scan_at": "2026-12-28T10:08:35.470739+00:00",
   "incident_index": {
     "1HazyOne707/tracer-tree#51270281114": {
       "repository": "1HazyOne707/tracer-tree",
